@@ -356,6 +356,7 @@ static std::string base_dir = "/data/data/com.termux/files/home/.config/WebBrows
 static std::string history_file = base_dir + "/history/history.txt";
 static std::string bookmark_file = base_dir + "/bookmarks/bookmarks.txt";
 static std::string adblock_file = base_dir + "/adblock/rules.txt";
+static std::string permissions_file = base_dir + "/permissions/permissions.txt";
 static std::string app_icon_path = "/data/data/com.termux/files/usr/share/icons/hicolor/64x64/apps/WebBrowser.png";
 
 struct RecordItem {
@@ -365,6 +366,15 @@ struct RecordItem {
 };
 static std::vector<RecordItem> history_list;
 static std::vector<RecordItem> bookmark_list;
+
+struct PermissionItem {
+    std::string origin;
+    std::string perm_key;
+    std::string decision; // "allow" or "deny"
+    std::string time;
+};
+static std::vector<PermissionItem> permission_list;
+static std::string permission_policy = "ask"; // "ask", "deny"
 
 struct DownloadCliItem {
     std::string filename;
@@ -425,6 +435,9 @@ static GtkWidget* pref_dev_action_bar = nullptr;
 
 static GtkListStore* history_store = nullptr;
 static GtkListStore* cookie_store = nullptr;
+static GtkWidget* pref_perm_policy_combo = nullptr;
+static GtkListStore* perm_store = nullptr;
+static GtkWidget* perm_tree_view = nullptr;
 static GtkListStore* bookmark_store = nullptr;
 
 static GtkWidget* bm_popover = nullptr;
@@ -1095,8 +1108,11 @@ void update_navigation_state(GtkWidget* explicit_page) {
     if (btn_refresh) {
         gtk_widget_show(btn_refresh);
         gtk_widget_set_sensitive(btn_refresh, TRUE);
-        set_vector_icon_type(icon_refresh, ICON_REFRESH);
-        gtk_widget_set_tooltip_text(btn_refresh, tr_full("刷新", "重新整理", "Reload"));
+        const gboolean is_loading = webkit_web_view_is_loading(webview) && !is_webview_visually_finished(webview);
+        set_vector_icon_type(icon_refresh, is_loading ? ICON_CLOSE : ICON_REFRESH);
+        gtk_widget_set_tooltip_text(btn_refresh, is_loading
+            ? tr_full("停止加载", "停止載入", "Stop loading")
+            : tr_full("刷新", "重新整理", "Reload"));
     }
     if (btn_sniffer_menu) {
         gtk_widget_set_visible(btn_sniffer_menu, resource_sniffer_enabled);
@@ -1166,6 +1182,7 @@ void load_settings() {
         else if (key == "language" && (value == "zh" || value == "en" || value == "zh-TW")) ui_language = value;
         else if (key == "search_engine" && !value.empty() && value != "baidu") search_engine = value;
         else if (key == "cookie_policy" && (value == "always" || value == "no_third_party" || value == "never")) cookie_policy = value;
+        else if (key == "permission_policy" && (value == "ask" || value == "deny")) permission_policy = value;
         else if (key == "ignore_tls_errors") ignore_tls_errors = (value == "1");
         else if (key == "adblock_enabled") adblock_enabled = (value == "1");
         else if (key == "download_dir" && !value.empty()) download_dir = value;
@@ -1189,8 +1206,8 @@ void load_settings() {
 void save_settings() {
     FILE* f = fopen(settings_file.c_str(), "w");
     if (!f) return;
-    fprintf(f, "theme=%s\nlanguage=%s\nsearch_engine=%s\ncookie_policy=%s\nignore_tls_errors=%d\nadblock_enabled=%d\ndownload_dir=%s\njavascript_enabled=%d\nwebgl_enabled=%d\nmedia_requires_gesture=%d\nsmooth_scrolling_enabled=%d\nauto_load_images=%d\ndns_prefetch_enabled=%d\npage_cache_enabled=%d\nwebaudio_enabled=%d\ndeveloper_extras_enabled=%d\nresource_sniffer_enabled=%d\npage_zoom_percent=%.0f\nzoom_setting_version=4\n",
-        ui_theme.c_str(), ui_language.c_str(), search_engine.c_str(), cookie_policy.c_str(),
+    fprintf(f, "theme=%s\nlanguage=%s\nsearch_engine=%s\ncookie_policy=%s\npermission_policy=%s\nignore_tls_errors=%d\nadblock_enabled=%d\ndownload_dir=%s\njavascript_enabled=%d\nwebgl_enabled=%d\nmedia_requires_gesture=%d\nsmooth_scrolling_enabled=%d\nauto_load_images=%d\ndns_prefetch_enabled=%d\npage_cache_enabled=%d\nwebaudio_enabled=%d\ndeveloper_extras_enabled=%d\nresource_sniffer_enabled=%d\npage_zoom_percent=%.0f\nzoom_setting_version=4\n",
+        ui_theme.c_str(), ui_language.c_str(), search_engine.c_str(), cookie_policy.c_str(), permission_policy.c_str(),
         ignore_tls_errors ? 1 : 0, adblock_enabled ? 1 : 0, download_dir.c_str(),
         javascript_enabled ? 1 : 0, webgl_enabled ? 1 : 0, media_requires_gesture ? 1 : 0,
         (smooth_scrolling_enabled ? 1 : 0), (auto_load_images ? 1 : 0), (dns_prefetch_enabled ? 1 : 0), (page_cache_enabled ? 1 : 0), (webaudio_enabled ? 1 : 0), (developer_extras_enabled ? 1 : 0), (resource_sniffer_enabled ? 1 : 0), page_zoom_percent);
@@ -3026,25 +3043,29 @@ void apply_zoom_to_all_tabs() {
     }
 }
 
+void apply_settings_to_webview(WebKitWebView* webview) {
+    if (!webview || !WEBKIT_IS_WEB_VIEW(webview)) return;
+    WebKitSettings* settings = webkit_web_view_get_settings(webview);
+    if (!settings) return;
+    webkit_settings_set_media_playback_requires_user_gesture(settings, media_requires_gesture);
+    webkit_settings_set_enable_javascript(settings, javascript_enabled);
+    webkit_settings_set_enable_webgl(settings, webgl_enabled);
+    webkit_settings_set_enable_smooth_scrolling(settings, smooth_scrolling_enabled);
+    webkit_settings_set_auto_load_images(settings, auto_load_images);
+    webkit_settings_set_enable_dns_prefetching(settings, dns_prefetch_enabled);
+    webkit_settings_set_enable_page_cache(settings, page_cache_enabled);
+    webkit_settings_set_enable_webaudio(settings, webaudio_enabled);
+    webkit_settings_set_enable_developer_extras(settings, developer_extras_enabled);
+    webkit_settings_set_enable_write_console_messages_to_stdout(settings, FALSE);
+}
+
 void apply_web_settings_to_all_tabs(bool reload_for_lang) {
     if (!notebook || !GTK_IS_NOTEBOOK(notebook)) return;
     for (int i = 0; i < gtk_notebook_get_n_pages(GTK_NOTEBOOK(notebook)); ++i) {
         GtkWidget* page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(notebook), i);
         GtkWidget* view = get_webview_from_page(page);
         if (view) {
-            WebKitSettings* settings = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(view));
-            webkit_settings_set_enable_javascript(settings, javascript_enabled);
-            webkit_settings_set_enable_webgl(settings, webgl_enabled);
-            webkit_settings_set_enable_smooth_scrolling(settings, smooth_scrolling_enabled);
-            webkit_settings_set_auto_load_images(settings, auto_load_images);
-            webkit_settings_set_enable_dns_prefetching(settings, dns_prefetch_enabled);
-    webkit_settings_set_enable_page_cache(settings, page_cache_enabled);
-    webkit_settings_set_enable_webaudio(settings, webaudio_enabled);
-    webkit_settings_set_enable_developer_extras(settings, developer_extras_enabled);
-            webkit_settings_set_enable_page_cache(settings, page_cache_enabled);
-            webkit_settings_set_enable_webaudio(settings, webaudio_enabled);
-            webkit_settings_set_enable_developer_extras(settings, developer_extras_enabled);
-            webkit_settings_set_media_playback_requires_user_gesture(settings, media_requires_gesture);
+            apply_settings_to_webview(WEBKIT_WEB_VIEW(view));
             if (reload_for_lang) webkit_web_view_reload(WEBKIT_WEB_VIEW(view));
         }
     }
@@ -3264,6 +3285,261 @@ void sync_tab_bar(int explicit_current) {
     gtk_widget_show_all(tab_bar_box);
 }
 
+static std::string get_origin_from_uri(const char* raw_uri) {
+    if (!raw_uri || !*raw_uri) return "";
+    std::string uri(raw_uri);
+    size_t scheme_pos = uri.find("://");
+    if (scheme_pos != std::string::npos) {
+        size_t host_start = scheme_pos + 3;
+        size_t path_start = uri.find('/', host_start);
+        if (path_start != std::string::npos) {
+            return uri.substr(0, path_start);
+        }
+        return uri;
+    }
+    return uri;
+}
+
+static std::string permission_key_from_request(WebKitPermissionRequest* request) {
+    if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(request)) return "geolocation";
+    if (WEBKIT_IS_NOTIFICATION_PERMISSION_REQUEST(request)) return "notifications";
+    if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
+        WebKitUserMediaPermissionRequest* um = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
+        const gboolean audio = webkit_user_media_permission_is_for_audio_device(um);
+        const gboolean video = webkit_user_media_permission_is_for_video_device(um);
+        if (audio && video) return "camera_mic";
+        if (video) return "camera";
+        if (audio) return "microphone";
+        return "media";
+    }
+    if (WEBKIT_IS_DEVICE_INFO_PERMISSION_REQUEST(request)) return "device_info";
+    if (WEBKIT_IS_MEDIA_KEY_SYSTEM_PERMISSION_REQUEST(request)) return "drm";
+#ifdef WEBKIT_IS_POINTER_LOCK_PERMISSION_REQUEST
+    if (WEBKIT_IS_POINTER_LOCK_PERMISSION_REQUEST(request)) return "pointer_lock";
+#endif
+    return "other";
+}
+
+static std::string permission_key_display(const std::string& key) {
+    if (key == "geolocation") return tr_full("位置信息", "位置資訊", "Location");
+    if (key == "notifications") return tr_full("桌面通知", "桌面通知", "Notifications");
+    if (key == "camera_mic") return tr_full("麦克风与摄像头", "麥克風與攝影機", "Microphone & Camera");
+    if (key == "camera") return tr_full("摄像头", "攝影機", "Camera");
+    if (key == "microphone") return tr_full("麦克风", "麥克風", "Microphone");
+    if (key == "media") return tr_full("媒体设备", "媒體裝置", "Media devices");
+    if (key == "device_info") return tr_full("媒体设备列表", "媒體裝置列表", "Media device list");
+    if (key == "drm") return tr_full("受保护媒体 (DRM)", "受保護媒體 (DRM)", "Protected media (DRM)");
+    if (key == "pointer_lock") return tr_full("鼠标锁定", "滑鼠鎖定", "Pointer lock");
+    return tr_full("其他权限", "其他權限", "Other permission");
+}
+
+void load_permissions() {
+    permission_list.clear();
+    FILE* f = fopen(permissions_file.c_str(), "r");
+    if (!f) return;
+    char buf[4096];
+    while (fgets(buf, sizeof(buf), f)) {
+        std::string line(buf);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        size_t p1 = line.find('|');
+        if (p1 == std::string::npos) continue;
+        size_t p2 = line.find('|', p1 + 1);
+        if (p2 == std::string::npos) continue;
+        size_t p3 = line.find('|', p2 + 1);
+        if (p3 == std::string::npos) continue;
+        PermissionItem item{
+            line.substr(0, p1),
+            line.substr(p1 + 1, p2 - p1 - 1),
+            line.substr(p2 + 1, p3 - p2 - 1),
+            line.substr(p3 + 1)
+        };
+        if (!item.origin.empty() && !item.perm_key.empty() &&
+            (item.decision == "allow" || item.decision == "deny")) {
+            permission_list.push_back(item);
+        }
+    }
+    fclose(f);
+}
+
+void save_permissions() {
+    ensure_dir_recursive(base_dir + "/permissions");
+    FILE* f = fopen(permissions_file.c_str(), "w");
+    if (!f) return;
+    for (const auto& item : permission_list) {
+        fprintf(f, "%s|%s|%s|%s\n",
+            sanitize_field(item.origin).c_str(),
+            sanitize_field(item.perm_key).c_str(),
+            sanitize_field(item.decision).c_str(),
+            sanitize_field(item.time).c_str());
+    }
+    fclose(f);
+}
+
+void refresh_permission_ui() {
+    if (!perm_store || !GTK_IS_LIST_STORE(perm_store)) return;
+    gtk_list_store_clear(perm_store);
+    for (int i = (int)permission_list.size() - 1; i >= 0; --i) {
+        const auto& item = permission_list[i];
+        GtkTreeIter iter;
+        gtk_list_store_append(perm_store, &iter);
+        const char* status_text = (item.decision == "allow")
+            ? tr_full("允许", "允許", "Allow")
+            : tr_full("拒绝", "拒絕", "Deny");
+        gtk_list_store_set(perm_store, &iter,
+            0, item.origin.c_str(),
+            1, permission_key_display(item.perm_key).c_str(),
+            2, status_text,
+            3, item.time.c_str(),
+            4, i,
+            -1);
+    }
+}
+
+void set_site_permission(const std::string& origin, const std::string& perm_key, const std::string& decision) {
+    if (origin.empty() || perm_key.empty()) return;
+    std::string ts = now_time_string();
+    bool updated = false;
+    for (auto& item : permission_list) {
+        if (item.origin == origin && item.perm_key == perm_key) {
+            item.decision = decision;
+            item.time = ts;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        permission_list.push_back({origin, perm_key, decision, ts});
+    }
+    save_permissions();
+    refresh_permission_ui();
+}
+
+static std::string describe_permission_request(WebKitPermissionRequest* request) {
+    if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(request)) {
+        return tr_full("获取您的地理位置信息", "取得您的地理位置資訊", "access your location");
+    }
+    if (WEBKIT_IS_NOTIFICATION_PERMISSION_REQUEST(request)) {
+        return tr_full("向您发送桌面通知", "向您發送桌面通知", "show notifications");
+    }
+    if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
+        WebKitUserMediaPermissionRequest* um = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
+        const gboolean audio = webkit_user_media_permission_is_for_audio_device(um);
+        const gboolean video = webkit_user_media_permission_is_for_video_device(um);
+        if (audio && video) {
+            return tr_full("使用您的麦克风和摄像头", "使用您的麥克風與攝影機", "use your microphone and camera");
+        }
+        if (video) {
+            return tr_full("使用您的摄像头", "使用您的攝影機", "use your camera");
+        }
+        if (audio) {
+            return tr_full("使用您的麦克风", "使用您的麥克風", "use your microphone");
+        }
+        return tr_full("访问媒体设备", "存取媒體裝置", "access media devices");
+    }
+    if (WEBKIT_IS_DEVICE_INFO_PERMISSION_REQUEST(request)) {
+        return tr_full("读取媒体设备列表", "讀取媒體裝置列表", "list your media devices");
+    }
+    if (WEBKIT_IS_MEDIA_KEY_SYSTEM_PERMISSION_REQUEST(request)) {
+        return tr_full("播放受保护的媒体内容 (DRM)", "播放受保護的媒體內容 (DRM)", "play protected media content (DRM)");
+    }
+#ifdef WEBKIT_IS_POINTER_LOCK_PERMISSION_REQUEST
+    if (WEBKIT_IS_POINTER_LOCK_PERMISSION_REQUEST(request)) {
+        return tr_full("锁定鼠标指针", "鎖定滑鼠指標", "lock your mouse pointer");
+    }
+#endif
+    return tr_full("请求特殊浏览器权限", "請求特殊瀏覽器權限", "request a browser permission");
+}
+
+struct PermDialogData {
+    WebKitPermissionRequest* request;
+    GtkWidget* remember_check;
+    std::string origin;
+    std::string perm_key;
+};
+
+gboolean on_permission_request(WebKitWebView* web_view, WebKitPermissionRequest* request, gpointer) {
+    if (!request || !WEBKIT_IS_PERMISSION_REQUEST(request)) return FALSE;
+
+    const gchar* raw_uri = web_view ? webkit_web_view_get_uri(web_view) : nullptr;
+    std::string origin = get_origin_from_uri(raw_uri);
+    std::string perm_key = permission_key_from_request(request);
+
+    if (!origin.empty()) {
+        for (const auto& item : permission_list) {
+            if (item.origin == origin && item.perm_key == perm_key) {
+                if (item.decision == "allow") {
+                    webkit_permission_request_allow(request);
+                } else {
+                    webkit_permission_request_deny(request);
+                }
+                return TRUE;
+            }
+        }
+    }
+
+    if (permission_policy == "deny") {
+        webkit_permission_request_deny(request);
+        return TRUE;
+    }
+
+    std::string site = !origin.empty() ? origin : ((raw_uri && *raw_uri) ? raw_uri : tr_full("当前网页", "目前網頁", "This website"));
+    if (site.size() > 80) site = site.substr(0, 77) + "...";
+
+    std::string perm_desc = describe_permission_request(request);
+    std::string msg = site + "\n\n" + tr_full("请求权限：", "請求權限：", "Requests permission to: ") + perm_desc;
+
+    GtkWidget* dialog = gtk_message_dialog_new(
+        main_window ? GTK_WINDOW(main_window) : NULL,
+        (GtkDialogFlags)(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+        GTK_MESSAGE_QUESTION,
+        GTK_BUTTONS_NONE,
+        "%s",
+        tr_full("网站权限请求", "網站權限請求", "Website Permission Request")
+    );
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", msg.c_str());
+
+    GtkWidget* remember_check = gtk_check_button_new_with_label(
+        tr_full("记住此网站的决定", "記住此網站的決定", "Remember this decision for this site"));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(remember_check), TRUE);
+    gtk_widget_set_margin_start(remember_check, 18);
+    gtk_widget_set_margin_end(remember_check, 18);
+    GtkWidget* content_area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_box_pack_start(GTK_BOX(content_area), remember_check, FALSE, FALSE, 4);
+
+    gtk_dialog_add_button(GTK_DIALOG(dialog), tr_full("拒绝", "拒絕", "Deny"), GTK_RESPONSE_REJECT);
+    GtkWidget* allow_btn = gtk_dialog_add_button(GTK_DIALOG(dialog), tr_full("允许", "允許", "Allow"), GTK_RESPONSE_ACCEPT);
+    gtk_style_context_add_class(gtk_widget_get_style_context(allow_btn), "suggested-action");
+
+    auto* pdata = new PermDialogData{WEBKIT_PERMISSION_REQUEST(g_object_ref(request)), remember_check, origin, perm_key};
+    g_signal_connect_data(dialog, "response", G_CALLBACK(+[](GtkDialog* dlg, gint response_id, gpointer data) {
+        auto* pd = static_cast<PermDialogData*>(data);
+        const bool allowed = (response_id == GTK_RESPONSE_ACCEPT);
+        const bool remember = pd->remember_check && GTK_IS_TOGGLE_BUTTON(pd->remember_check)
+            ? gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pd->remember_check))
+            : false;
+        if (allowed) {
+            webkit_permission_request_allow(pd->request);
+            update_status_text(tr_full("已允许网站权限", "已允許網站權限", "Permission allowed"), TRUE);
+        } else {
+            webkit_permission_request_deny(pd->request);
+            update_status_text(tr_full("已拒绝网站权限", "已拒絕網站權限", "Permission denied"), TRUE);
+        }
+        if (remember && !pd->origin.empty()) {
+            set_site_permission(pd->origin, pd->perm_key, allowed ? "allow" : "deny");
+        }
+        gtk_widget_destroy(GTK_WIDGET(dlg));
+    }), pdata, +[](gpointer data, GClosure*) {
+        auto* pd = static_cast<PermDialogData*>(data);
+        if (pd) {
+            if (pd->request) g_object_unref(pd->request);
+            delete pd;
+        }
+    }, (GConnectFlags)0);
+
+    gtk_widget_show_all(dialog);
+    return TRUE;
+}
+
 void add_tab(const char* url) {
     if (!notebook || !GTK_IS_NOTEBOOK(notebook) || !web_context) return;
     GtkWidget* webview = GTK_WIDGET(g_object_new(
@@ -3276,15 +3552,9 @@ void add_tab(const char* url) {
     gtk_widget_set_can_focus(webview, TRUE);
     gtk_widget_add_events(webview, GDK_BUTTON_PRESS_MASK);
 
-    WebKitSettings* settings = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(webview));
-    webkit_settings_set_media_playback_requires_user_gesture(settings, media_requires_gesture);
-    webkit_settings_set_enable_javascript(settings, javascript_enabled);
-    webkit_settings_set_enable_webgl(settings, webgl_enabled);
-    webkit_settings_set_enable_smooth_scrolling(settings, smooth_scrolling_enabled);
-    webkit_settings_set_auto_load_images(settings, auto_load_images);
-    webkit_settings_set_enable_dns_prefetching(settings, dns_prefetch_enabled);
-    webkit_settings_set_enable_write_console_messages_to_stdout(settings, FALSE);
+    apply_settings_to_webview(WEBKIT_WEB_VIEW(webview));
 
+    g_signal_connect(webview, "permission-request", G_CALLBACK(on_permission_request), NULL);
     g_signal_connect(webview, "load-changed", G_CALLBACK(on_load_changed), NULL);
     g_signal_connect(webview, "load-failed", G_CALLBACK(on_load_failed), NULL);
     g_signal_connect(webview, "web-process-terminated", G_CALLBACK(on_web_process_terminated), NULL);
@@ -3363,6 +3633,10 @@ void update_pref_action_bars_visibility() {
             const gchar* id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(pref_cookie_combo));
             if (id && cookie_policy != id) dirty = true;
         }
+        if (pref_perm_policy_combo) {
+            const gchar* id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(pref_perm_policy_combo));
+            if (id && permission_policy != id) dirty = true;
+        }
         if (pref_media_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_media_check)) != media_requires_gesture) dirty = true;
         if (pref_tls_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_tls_check)) != ignore_tls_errors) dirty = true;
         if (pref_ad_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_ad_check)) != adblock_enabled) dirty = true;
@@ -3396,6 +3670,7 @@ void reset_all_pref_drafts() {
         }
     }
     if (pref_cookie_combo) gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_cookie_combo), cookie_policy.c_str());
+    if (pref_perm_policy_combo) gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_perm_policy_combo), permission_policy.c_str());
     if (pref_media_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_media_check), media_requires_gesture);
     if (pref_tls_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_tls_check), ignore_tls_errors);
     if (pref_ad_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_ad_check), adblock_enabled);
@@ -3516,6 +3791,7 @@ void on_refresh(GtkWidget* w, gpointer d) {
     if (strcmp(ptype, "preferences") == 0) {
         read_records(history_file, history_list);
         read_records(bookmark_file, bookmark_list);
+    load_permissions();
         refresh_history_ui();
         refresh_bookmark_ui();
         refresh_cookies_from_manager();
@@ -3524,7 +3800,11 @@ void on_refresh(GtkWidget* w, gpointer d) {
     }
     GtkWidget* wv = get_webview_from_page(cur_page);
     if (!wv) return;
-    webkit_web_view_reload(WEBKIT_WEB_VIEW(wv));
+    if (webkit_web_view_is_loading(WEBKIT_WEB_VIEW(wv)) && !is_webview_visually_finished(WEBKIT_WEB_VIEW(wv))) {
+        webkit_web_view_stop_loading(WEBKIT_WEB_VIEW(wv));
+    } else {
+        webkit_web_view_reload(WEBKIT_WEB_VIEW(wv));
+    }
 }
 
 void rebuild_search_engines_ui() {
@@ -3849,6 +4129,7 @@ void open_preferences_tab(const char* section_name) {
         add_if_exists("history/history.txt");
         add_if_exists("bookmarks/bookmarks.txt");
         add_if_exists("adblock/rules.txt");
+        add_if_exists("permissions/permissions.txt");
 
         if (targets.empty()) {
             update_status_text(tr_full("没有可导出的用户数据", "沒有可匯出的使用者資料", "No user data to export"), TRUE);
@@ -3910,6 +4191,7 @@ void open_preferences_tab(const char* section_name) {
                     read_records(history_file, history_list);
                     read_records(bookmark_file, bookmark_list);
                     load_adblock_rules();
+                    load_permissions();
 
                     apply_app_theme();
                     apply_ui_language();
@@ -3921,6 +4203,7 @@ void open_preferences_tab(const char* section_name) {
                     if (btn_sniffer_menu) gtk_widget_set_visible(btn_sniffer_menu, resource_sniffer_enabled);
                     refresh_history_ui();
                     refresh_bookmark_ui();
+                    refresh_permission_ui();
                     rebuild_search_engines_ui();
                     reset_all_pref_drafts();
                     update_status_text(tr_full("用户数据已导入并生效", "使用者資料已匯入並生效", "User data imported and applied"), TRUE);
@@ -4211,6 +4494,112 @@ void open_preferences_tab(const char* section_name) {
     gtk_box_pack_start(GTK_BOX(sec_card), pref_tls_check, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(priv_box), sec_card, FALSE, FALSE, 0);
 
+    // 卡片 B2: 网页权限管理（与 Cookies 类似的网站权限策略与列表管理）
+    GtkWidget* perm_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_style_context_add_class(gtk_widget_get_style_context(perm_card), "fx-card");
+    GtkWidget* perm_hdr = gtk_label_new(tr_full("网页权限管理", "網頁權限管理", "Website Permissions"));
+    gtk_style_context_add_class(gtk_widget_get_style_context(perm_hdr), "fx-section-title");
+    gtk_label_set_xalign(GTK_LABEL(perm_hdr), 0.0f);
+    gtk_box_pack_start(GTK_BOX(perm_card), perm_hdr, FALSE, FALSE, 0);
+
+    GtkWidget* perm_policy_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    GtkWidget* perm_policy_lbl = gtk_label_new(tr_full("默认权限策略", "預設權限原則", "Default permission policy"));
+    pref_perm_policy_combo = gtk_combo_box_text_new();
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_perm_policy_combo), "ask", tr_full("每次询问（推荐）", "每次詢問（建議）", "Ask every time (Recommended)"));
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_perm_policy_combo), "deny", tr_full("默认拒绝所有未授权请求", "預設拒絕所有未授權請求", "Block all new permission requests"));
+    gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_perm_policy_combo), permission_policy.c_str());
+    g_signal_connect(pref_perm_policy_combo, "changed", G_CALLBACK(+[](GtkComboBox*, gpointer) {
+        if (!pref_syncing_ui) update_pref_action_bars_visibility();
+    }), NULL);
+    gtk_box_pack_start(GTK_BOX(perm_policy_row), perm_policy_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(perm_policy_row), pref_perm_policy_combo, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(perm_card), perm_policy_row, FALSE, FALSE, 0);
+
+    GtkWidget* perm_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget* toggle_perm_btn = gtk_button_new_with_label(tr_full("切换允许/拒绝", "切換允許/拒絕", "Toggle Allow/Deny"));
+    GtkWidget* del_perm_btn = gtk_button_new_with_label(tr_full("删除选中", "刪除選中", "Remove selected"));
+    GtkWidget* clear_perm_btn = gtk_button_new_with_label(tr_full("清空全部权限", "清空全部權限", "Clear all permissions"));
+    gtk_widget_set_can_focus(toggle_perm_btn, FALSE);
+    gtk_widget_set_can_focus(del_perm_btn, FALSE);
+    gtk_widget_set_can_focus(clear_perm_btn, FALSE);
+    gtk_box_pack_start(GTK_BOX(perm_btns), toggle_perm_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(perm_btns), del_perm_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(perm_btns), clear_perm_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(perm_card), perm_btns, FALSE, FALSE, 0);
+
+    GtkWidget* scroll_perm = gtk_scrolled_window_new(NULL, NULL);
+    gtk_widget_set_size_request(scroll_perm, -1, 160);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_perm), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    perm_store = gtk_list_store_new(5, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT);
+    perm_tree_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(perm_store));
+    g_object_unref(perm_store);
+
+    auto add_perm_col = [&](const char* title, int col_id, int width_chars, int max_chars, bool expand) {
+        GtkCellRenderer* r = gtk_cell_renderer_text_new();
+        g_object_set(r, "ellipsize", PANGO_ELLIPSIZE_END, "ellipsize-set", TRUE,
+                     "width-chars", width_chars, "max-width-chars", max_chars, NULL);
+        GtkTreeViewColumn* c = gtk_tree_view_column_new_with_attributes(title, r, "text", col_id, NULL);
+        gtk_tree_view_column_set_expand(c, expand);
+        gtk_tree_view_column_set_resizable(c, TRUE);
+        gtk_tree_view_append_column(GTK_TREE_VIEW(perm_tree_view), c);
+    };
+    add_perm_col(tr_full("网站", "網站", "Site"), 0, 18, 34, true);
+    add_perm_col(tr_full("权限", "權限", "Permission"), 1, 14, 24, false);
+    add_perm_col(tr_full("状态", "狀態", "Status"), 2, 8, 12, false);
+    add_perm_col(tr_full("时间", "時間", "Time"), 3, 16, 22, false);
+
+    gtk_container_add(GTK_CONTAINER(scroll_perm), perm_tree_view);
+    gtk_box_pack_start(GTK_BOX(perm_card), scroll_perm, FALSE, FALSE, 0);
+    refresh_permission_ui();
+
+    g_signal_connect(toggle_perm_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        if (!perm_tree_view || !GTK_IS_TREE_VIEW(perm_tree_view)) return;
+        GtkTreeSelection* sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(perm_tree_view));
+        GtkTreeModel* model = nullptr;
+        GtkTreeIter iter;
+        if (sel && gtk_tree_selection_get_selected(sel, &model, &iter)) {
+            gint idx = -1;
+            gtk_tree_model_get(model, &iter, 4, &idx, -1);
+            if (idx >= 0 && idx < (gint)permission_list.size()) {
+                permission_list[idx].decision = (permission_list[idx].decision == "allow") ? "deny" : "allow";
+                permission_list[idx].time = now_time_string();
+                save_permissions();
+                refresh_permission_ui();
+                update_status_text(tr_full("已更新网站权限", "已更新網站權限", "Site permission updated"), TRUE);
+            }
+        } else {
+            update_status_text(tr_full("请先选择一条权限记录", "請先選擇一條權限記錄", "Select a permission entry first"), TRUE);
+        }
+    }), NULL);
+
+    g_signal_connect(del_perm_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        if (!perm_tree_view || !GTK_IS_TREE_VIEW(perm_tree_view)) return;
+        GtkTreeSelection* sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(perm_tree_view));
+        GtkTreeModel* model = nullptr;
+        GtkTreeIter iter;
+        if (sel && gtk_tree_selection_get_selected(sel, &model, &iter)) {
+            gint idx = -1;
+            gtk_tree_model_get(model, &iter, 4, &idx, -1);
+            if (idx >= 0 && idx < (gint)permission_list.size()) {
+                permission_list.erase(permission_list.begin() + idx);
+                save_permissions();
+                refresh_permission_ui();
+                update_status_text(tr_full("已删除选中权限记录", "已刪除選中權限記錄", "Permission entry removed"), TRUE);
+            }
+        } else {
+            update_status_text(tr_full("请先选择一条权限记录", "請先選擇一條權限記錄", "Select a permission entry first"), TRUE);
+        }
+    }), NULL);
+
+    g_signal_connect(clear_perm_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        permission_list.clear();
+        save_permissions();
+        refresh_permission_ui();
+        update_status_text(tr_full("已清空全部网站权限", "已清空全部網站權限", "All site permissions cleared"), TRUE);
+    }), NULL);
+
+    gtk_box_pack_start(GTK_BOX(priv_box), perm_card, FALSE, FALSE, 0);
+
     // 卡片 C: 自定义广告拦截（默认无规则，需用户自行写入）
     GtkWidget* ad_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_style_context_add_class(gtk_widget_get_style_context(ad_card), "fx-card");
@@ -4258,6 +4647,10 @@ void open_preferences_tab(const char* section_name) {
         if (pref_cookie_combo) {
             const gchar* id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(pref_cookie_combo));
             if (id && cookie_policy != id) { cookie_policy = id; policy_changed = true; }
+        }
+        if (pref_perm_policy_combo) {
+            const gchar* id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(pref_perm_policy_combo));
+            if (id && permission_policy != id) { permission_policy = id; }
         }
         if (pref_media_check) {
             bool val = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_media_check));
@@ -4548,7 +4941,9 @@ void open_preferences_tab(const char* section_name) {
         pref_sniffer_check = nullptr;
         pref_dev_action_bar = nullptr;
         adblock_status_lbl = nullptr;
-        history_store = bookmark_store = cookie_store = nullptr;
+        history_store = bookmark_store = cookie_store = perm_store = nullptr;
+        pref_perm_policy_combo = nullptr;
+        perm_tree_view = nullptr;
         record_selection_columns.clear();
         record_multi_button = record_select_all_button = record_invert_button = record_delete_button = record_copy_button = nullptr;
         pref_back_stack.clear();
@@ -4602,6 +4997,7 @@ void build_ui(GtkWidget* window) {
     mkdir((base_dir + "/history").c_str(), 0777);
     mkdir((base_dir + "/bookmarks").c_str(), 0777);
     mkdir((base_dir + "/adblock").c_str(), 0777);
+    mkdir((base_dir + "/permissions").c_str(), 0777);
     mkdir((base_dir + "/cookies").c_str(), 0777);
     mkdir((base_dir + "/cache").c_str(), 0777);
 
