@@ -1,7 +1,7 @@
 clear
 cat << "INFO"
 ========================================================
-程序版本:v25.6beta
+程序版本:v26.6beta
 菜单版本:v2.2
 ========================================================
 [1]安装依赖   [2]配置程序   [3]删除整体   [*]退出菜单
@@ -9,7 +9,7 @@ cat << "INFO"
 *输入对应数字启动服务
 INFO
 ER(){
-pkg update -y &&
+pkg update && pkg upgrade &&
 pkg install x11-repo gtk3 webkit2gtk-4.1 pulseaudio gstreamer gst-plugins-base gst-plugins-good gst-libav clang make cmake pkg-config -y
 read -p "*回车返回"
 exit 0
