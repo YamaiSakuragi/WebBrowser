@@ -1,7 +1,7 @@
 #include <webkit2/webkit2.h>
 #include <gtk/gtk.h>
-#include <gdk/gdkkeysyms.h>
 #include <cstdio>
+#include <glib/gstdio.h>
 #include <cstring>
 #include <cctype>
 #include <string>
@@ -11,7 +11,6 @@
 #include <memory>
 #include <algorithm>
 #include <sstream>
-#include <fstream>
 #include <cmath>
 #include <cstdlib>
 #include <pango/pango.h>
@@ -28,7 +27,6 @@ enum IconType {
     ICON_CLOSE,
     ICON_SETTINGS,
     ICON_HISTORY,
-    ICON_COOKIE,
     ICON_GLOBE,
     ICON_APP_LOGO,
     ICON_COPY,
@@ -184,24 +182,6 @@ static gboolean on_vector_icon_draw(GtkWidget* widget, cairo_t* cr, gpointer) {
             cairo_stroke(cr);
             break;
         }
-        case ICON_COOKIE: {
-            cairo_set_line_width(cr, 1.5);
-            double r = s * 0.36;
-            cairo_arc(cr, cx, cy, r, 0, 2 * M_PI);
-            cairo_stroke(cr);
-            double cr_r = std::max(1.1, s * 0.065);
-            double pts[4][2] = {
-                {-0.38, -0.30},
-                { 0.34, -0.26},
-                {-0.26,  0.34},
-                { 0.32,  0.28}
-            };
-            for (int i = 0; i < 4; ++i) {
-                cairo_arc(cr, cx + r * pts[i][0], cy + r * pts[i][1], cr_r, 0, 2 * M_PI);
-                cairo_fill(cr);
-            }
-            break;
-        }
         case ICON_GLOBE: {
             cairo_set_line_width(cr, 1.4);
             double r = s * 0.36;
@@ -340,6 +320,12 @@ static GtkWidget* notebook = nullptr;
 static GtkWidget* tab_bar_box = nullptr;
 static GtkWidget* url_entry = nullptr;
 static GtkWidget* progress_bar = nullptr;
+static GtkWidget* tab_strip_scroll = nullptr;
+static GtkWidget* nav_toolbar = nullptr;
+static GtkWidget* perm_overlay_card = nullptr;
+static GtkWidget* perm_overlay_title = nullptr;
+static GtkWidget* perm_overlay_msg = nullptr;
+static GtkWidget* perm_overlay_remember = nullptr;
 static GtkWidget* status_overlay = nullptr;
 static guint status_hide_timer = 0;
 static guint resize_timer_id = 0;
@@ -372,6 +358,7 @@ struct PermissionItem {
     std::string perm_key;
     std::string decision; // "allow" or "deny"
     std::string time;
+    int hit_count = 1;
 };
 static std::vector<PermissionItem> permission_list;
 static std::string permission_policy = "ask"; // "ask", "deny"
@@ -398,9 +385,9 @@ static GtkWidget* preferences_page = nullptr;
 static GtkWidget* preferences_sidebar = nullptr;
 static GtkWidget* preferences_stack = nullptr;
 static GtkWidget* pref_right_scroll = nullptr;
-static std::vector<int> pref_back_stack;
-static std::vector<int> pref_forward_stack;
-static int pref_current_row = -1;
+static std::vector<std::string> pref_back_stack;
+static std::vector<std::string> pref_forward_stack;
+static std::string pref_current_page = "general";
 static bool pref_navigating_history = false;
 static GtkWidget* pref_data_toolbar = nullptr;
 static bool pref_syncing_ui = false;
@@ -426,18 +413,20 @@ static GtkWidget* pref_js_check = nullptr;
 static GtkWidget* pref_webgl_check = nullptr;
 static GtkWidget* pref_smooth_scroll_check = nullptr;
 static GtkWidget* pref_auto_images_check = nullptr;
-static GtkWidget* pref_dns_prefetch_check = nullptr;
 static GtkWidget* pref_page_cache_check = nullptr;
 static GtkWidget* pref_webaudio_check = nullptr;
 static GtkWidget* pref_inspector_check = nullptr;
 static GtkWidget* pref_sniffer_check = nullptr;
+static GtkWidget* pref_auto_clear_cache_check = nullptr;
 static GtkWidget* pref_dev_action_bar = nullptr;
 
 static GtkListStore* history_store = nullptr;
 static GtkListStore* cookie_store = nullptr;
+static std::vector<SoupCookie*> cached_cookies;
 static GtkWidget* pref_perm_policy_combo = nullptr;
 static GtkListStore* perm_store = nullptr;
-static GtkWidget* perm_tree_view = nullptr;
+static GtkWidget* pref_back_to_privacy_btn = nullptr;
+
 static GtkListStore* bookmark_store = nullptr;
 
 static GtkWidget* bm_popover = nullptr;
@@ -499,12 +488,12 @@ static bool javascript_enabled = true;
 static bool webgl_enabled = true;
 static bool smooth_scrolling_enabled = true;
 static bool auto_load_images = true;
-static bool dns_prefetch_enabled = false;
 static bool page_cache_enabled = true;
 static bool webaudio_enabled = true;
-static bool developer_extras_enabled = false;
+static bool developer_extras_enabled = true;
 static bool media_requires_gesture = true;
-static bool resource_sniffer_enabled = false;
+static bool resource_sniffer_enabled = true;
+static bool auto_clear_cache_on_exit = false;
 static double page_zoom_percent = 50.0;
 static bool zoom_setting_version_seen = false;
 
@@ -550,6 +539,23 @@ std::string now_time_string() {
     char time_buf[64] = "0000-00-00 00:00:00";
     if (tm_info) strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", tm_info);
     return time_buf;
+}
+
+static void clear_dir_contents(const std::string& dir_path) {
+    GDir* dir = g_dir_open(dir_path.c_str(), 0, NULL);
+    if (!dir) return;
+    const gchar* name = nullptr;
+    while ((name = g_dir_read_name(dir)) != nullptr) {
+        std::string full = dir_path + "/" + name;
+        struct stat st{};
+        if (stat(full.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            clear_dir_contents(full);
+            g_rmdir(full.c_str());
+        } else {
+            g_unlink(full.c_str());
+        }
+    }
+    g_dir_close(dir);
 }
 
 void ensure_dir_recursive(const std::string& path) {
@@ -1077,7 +1083,7 @@ void update_navigation_state(GtkWidget* explicit_page) {
             gtk_widget_set_sensitive(btn_forward, !pref_forward_stack.empty());
             gtk_widget_queue_draw(btn_forward);
         }
-        const bool is_data_subpage = (pref_current_row == 4 || pref_current_row == 5);
+        const bool is_data_subpage = (pref_current_page == "history" || pref_current_page == "bookmarks" || pref_current_page == "cookies" || pref_current_page == "permissions");
         if (btn_refresh) {
             if (is_data_subpage) {
                 gtk_widget_show(btn_refresh);
@@ -1189,9 +1195,9 @@ void load_settings() {
         else if (key == "javascript_enabled") javascript_enabled = (value == "1");
         else if (key == "webgl_enabled") webgl_enabled = (value == "1");
         else if (key == "resource_sniffer_enabled") resource_sniffer_enabled = (value == "1");
+        else if (key == "auto_clear_cache_on_exit") auto_clear_cache_on_exit = (value == "1");
         else if (key == "smooth_scrolling_enabled") smooth_scrolling_enabled = (value == "1");
         else if (key == "auto_load_images") auto_load_images = (value == "1");
-        else if (key == "dns_prefetch_enabled") dns_prefetch_enabled = (value == "1");
         else if (key == "page_cache_enabled") page_cache_enabled = (value == "1");
         else if (key == "webaudio_enabled") webaudio_enabled = (value == "1");
         else if (key == "developer_extras_enabled") developer_extras_enabled = (value == "1");
@@ -1206,11 +1212,11 @@ void load_settings() {
 void save_settings() {
     FILE* f = fopen(settings_file.c_str(), "w");
     if (!f) return;
-    fprintf(f, "theme=%s\nlanguage=%s\nsearch_engine=%s\ncookie_policy=%s\npermission_policy=%s\nignore_tls_errors=%d\nadblock_enabled=%d\ndownload_dir=%s\njavascript_enabled=%d\nwebgl_enabled=%d\nmedia_requires_gesture=%d\nsmooth_scrolling_enabled=%d\nauto_load_images=%d\ndns_prefetch_enabled=%d\npage_cache_enabled=%d\nwebaudio_enabled=%d\ndeveloper_extras_enabled=%d\nresource_sniffer_enabled=%d\npage_zoom_percent=%.0f\nzoom_setting_version=4\n",
+    fprintf(f, "theme=%s\nlanguage=%s\nsearch_engine=%s\ncookie_policy=%s\npermission_policy=%s\nignore_tls_errors=%d\nadblock_enabled=%d\ndownload_dir=%s\njavascript_enabled=%d\nwebgl_enabled=%d\nmedia_requires_gesture=%d\nsmooth_scrolling_enabled=%d\nauto_load_images=%d\npage_cache_enabled=%d\nwebaudio_enabled=%d\ndeveloper_extras_enabled=%d\nresource_sniffer_enabled=%d\nauto_clear_cache_on_exit=%d\npage_zoom_percent=%.0f\nzoom_setting_version=4\n",
         ui_theme.c_str(), ui_language.c_str(), search_engine.c_str(), cookie_policy.c_str(), permission_policy.c_str(),
         ignore_tls_errors ? 1 : 0, adblock_enabled ? 1 : 0, download_dir.c_str(),
         javascript_enabled ? 1 : 0, webgl_enabled ? 1 : 0, media_requires_gesture ? 1 : 0,
-        (smooth_scrolling_enabled ? 1 : 0), (auto_load_images ? 1 : 0), (dns_prefetch_enabled ? 1 : 0), (page_cache_enabled ? 1 : 0), (webaudio_enabled ? 1 : 0), (developer_extras_enabled ? 1 : 0), (resource_sniffer_enabled ? 1 : 0), page_zoom_percent);
+        (smooth_scrolling_enabled ? 1 : 0), (auto_load_images ? 1 : 0), (page_cache_enabled ? 1 : 0), (webaudio_enabled ? 1 : 0), (developer_extras_enabled ? 1 : 0), (resource_sniffer_enabled ? 1 : 0), (auto_clear_cache_on_exit ? 1 : 0), page_zoom_percent);
     fclose(f);
 }
 
@@ -2098,17 +2104,13 @@ void rebuild_history_popover_ui() {
     }
 }
 
-int record_selected_column(GtkTreeModel*) {
-    return REC_SELECTED;
-}
-
 void on_record_toggle(GtkCellRendererToggle* renderer, gchar* path_str, gpointer data) {
     GtkTreeModel* model = GTK_TREE_MODEL(data);
     GtkTreePath* path = gtk_tree_path_new_from_string(path_str);
     GtkTreeIter iter;
     if (gtk_tree_model_get_iter(model, &iter, path)) {
         gboolean selected = FALSE;
-        const int selected_col = record_selected_column(model);
+        const int selected_col = REC_SELECTED;
         gtk_tree_model_get(model, &iter, selected_col, &selected, -1);
         gtk_list_store_set(GTK_LIST_STORE(model), &iter, selected_col, !selected, -1);
     }
@@ -2125,23 +2127,6 @@ void open_record_row_url(GtkTreeModel* model, GtkTreeIter* iter) {
     g_free(url);
 }
 
-gboolean on_record_button_press(GtkWidget* tree, GdkEventButton* event, gpointer) {
-    if (event->type != GDK_BUTTON_PRESS || event->button != 3) return FALSE;
-
-    GtkTreePath* path = nullptr;
-    if (!gtk_tree_view_get_path_at_pos(GTK_TREE_VIEW(tree), (int)event->x, (int)event->y,
-            &path, nullptr, nullptr, nullptr))
-        return FALSE;
-
-    GtkTreeModel* model = gtk_tree_view_get_model(GTK_TREE_VIEW(tree));
-    GtkTreeIter iter;
-    if (gtk_tree_model_get_iter(model, &iter, path)) {
-        open_record_row_url(model, &iter);
-    }
-    gtk_tree_path_free(path);
-    return TRUE;
-}
-
 void on_record_row_activated(GtkTreeView* tree, GtkTreePath* path, GtkTreeViewColumn*, gpointer) {
     GtkTreeModel* model = gtk_tree_view_get_model(tree);
     GtkTreeIter iter;
@@ -2150,7 +2135,11 @@ void on_record_row_activated(GtkTreeView* tree, GtkTreePath* path, GtkTreeViewCo
     }
 }
 
-GtkWidget* create_record_tree(GtkListStore* store) {
+GtkWidget* create_record_tree(GtkListStore* store,
+                               const char* col1_title = nullptr,
+                               const char* col2_title = nullptr,
+                               const char* col3_title = nullptr,
+                               GCallback row_activated_cb = G_CALLBACK(on_record_row_activated)) {
     GtkWidget* tree = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store));
 
     {
@@ -2166,7 +2155,7 @@ GtkWidget* create_record_tree(GtkListStore* store) {
     g_object_set(text, "ellipsize", PANGO_ELLIPSIZE_END, "ellipsize-set", TRUE,
                  "width-chars", 20, "max-width-chars", 34, NULL);
     GtkTreeViewColumn* col = gtk_tree_view_column_new_with_attributes(
-        tr_full("网页标题", "網頁標題", "Page title"), text, "text", REC_TEXT, NULL);
+        col1_title ? col1_title : tr_full("网页标题", "網頁標題", "Page title"), text, "text", REC_TEXT, NULL);
     gtk_tree_view_column_set_expand(col, TRUE);
     gtk_tree_view_column_set_resizable(col, TRUE);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree), col);
@@ -2174,7 +2163,8 @@ GtkWidget* create_record_tree(GtkListStore* store) {
     text = gtk_cell_renderer_text_new();
     g_object_set(text, "ellipsize", PANGO_ELLIPSIZE_END, "ellipsize-set", TRUE,
                  "width-chars", 22, "max-width-chars", 38, NULL);
-    col = gtk_tree_view_column_new_with_attributes(tr_full("网址", "網址", "Address"), text, "text", REC_URL, NULL);
+    col = gtk_tree_view_column_new_with_attributes(
+        col2_title ? col2_title : tr_full("网址", "網址", "Address"), text, "text", REC_URL, NULL);
     gtk_tree_view_column_set_expand(col, TRUE);
     gtk_tree_view_column_set_resizable(col, TRUE);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree), col);
@@ -2182,14 +2172,14 @@ GtkWidget* create_record_tree(GtkListStore* store) {
     text = gtk_cell_renderer_text_new();
     g_object_set(text, "ellipsize", PANGO_ELLIPSIZE_END, "ellipsize-set", TRUE,
                  "width-chars", 17, "max-width-chars", 22, NULL);
-    col = gtk_tree_view_column_new_with_attributes(tr_full("时间", "時間", "Time"), text, "text", REC_TIME, NULL);
+    col = gtk_tree_view_column_new_with_attributes(
+        col3_title ? col3_title : tr_full("时间", "時間", "Time"), text, "text", REC_TIME, NULL);
     gtk_tree_view_column_set_resizable(col, TRUE);
     gtk_tree_view_append_column(GTK_TREE_VIEW(tree), col);
 
-    g_signal_connect(tree, "button-press-event",
-                     G_CALLBACK(on_record_button_press), nullptr);
-    g_signal_connect(tree, "row-activated",
-                     G_CALLBACK(on_record_row_activated), nullptr);
+    if (row_activated_cb) {
+        g_signal_connect(tree, "row-activated", row_activated_cb, nullptr);
+    }
     return tree;
 }
 
@@ -2205,8 +2195,10 @@ void set_record_multi_mode(bool enabled) {
 }
 
 GtkListStore* current_pref_data_store() {
-    if (pref_current_row == 4) return history_store;
-    if (pref_current_row == 5) return bookmark_store;
+    if (pref_current_page == "history") return history_store;
+    if (pref_current_page == "bookmarks") return bookmark_store;
+    if (pref_current_page == "cookies") return cookie_store;
+    if (pref_current_page == "permissions") return perm_store;
     return nullptr;
 }
 
@@ -2218,7 +2210,7 @@ void on_record_select_all(GtkWidget*, gpointer) {
     GtkTreeIter iter;
     gboolean valid = gtk_tree_model_get_iter_first(GTK_TREE_MODEL(store), &iter);
     while (valid) {
-        const int selected_col = record_selected_column(GTK_TREE_MODEL(store));
+        const int selected_col = REC_SELECTED;
         gtk_list_store_set(store, &iter, selected_col, TRUE, -1);
         valid = gtk_tree_model_iter_next(GTK_TREE_MODEL(store), &iter);
     }
@@ -2231,7 +2223,7 @@ void on_record_invert(GtkWidget*, gpointer) {
     gboolean valid = gtk_tree_model_get_iter_first(GTK_TREE_MODEL(store), &iter);
     while (valid) {
         gboolean selected = FALSE;
-        const int selected_col = record_selected_column(GTK_TREE_MODEL(store));
+        const int selected_col = REC_SELECTED;
         gtk_tree_model_get(GTK_TREE_MODEL(store), &iter, selected_col, &selected, -1);
         gtk_list_store_set(GTK_LIST_STORE(store), &iter, selected_col, !selected, -1);
         valid = gtk_tree_model_iter_next(GTK_TREE_MODEL(store), &iter);
@@ -2239,25 +2231,21 @@ void on_record_invert(GtkWidget*, gpointer) {
 }
 
 void on_record_copy_selected(GtkWidget*, gpointer) {
+    GtkListStore* store = current_pref_data_store();
+    if (!store) return;
     std::string copied;
-    {
-        GtkListStore* store = current_pref_data_store();
-        if (!store) return;
-        GtkTreeIter iter;
-        gboolean valid = gtk_tree_model_get_iter_first(GTK_TREE_MODEL(store), &iter);
-        while (valid) {
-            gboolean selected = FALSE;
-            gtk_tree_model_get(GTK_TREE_MODEL(store), &iter, record_selected_column(GTK_TREE_MODEL(store)), &selected, -1);
-            if (selected) {
-                gchar *a = nullptr, *b = nullptr, *c = nullptr;
-                if (pref_current_row == 4 || pref_current_row == 5) {
-                    gtk_tree_model_get(GTK_TREE_MODEL(store), &iter, REC_TEXT, &a, REC_URL, &b, REC_TIME, &c, -1);
-                    copied += (a ? a : "") + std::string("\t") + (b ? b : "") + "\t" + (c ? c : "") + "\n";
-                }
-                g_free(a); g_free(b); g_free(c);
-            }
-            valid = gtk_tree_model_iter_next(GTK_TREE_MODEL(store), &iter);
+    GtkTreeIter iter;
+    gboolean valid = gtk_tree_model_get_iter_first(GTK_TREE_MODEL(store), &iter);
+    while (valid) {
+        gboolean selected = FALSE;
+        gtk_tree_model_get(GTK_TREE_MODEL(store), &iter, REC_SELECTED, &selected, -1);
+        if (selected) {
+            gchar *a = nullptr, *b = nullptr, *c = nullptr;
+            gtk_tree_model_get(GTK_TREE_MODEL(store), &iter, REC_TEXT, &a, REC_URL, &b, REC_TIME, &c, -1);
+            copied += (a ? a : "") + std::string("\t") + (b ? b : "") + "\t" + (c ? c : "") + "\n";
+            g_free(a); g_free(b); g_free(c);
         }
+        valid = gtk_tree_model_iter_next(GTK_TREE_MODEL(store), &iter);
     }
     if (copied.empty()) {
         update_status_text(tr_full("请先勾选要复制的项目", "請先勾選要複製的項目", "Select items to copy first"), TRUE);
@@ -2267,6 +2255,10 @@ void on_record_copy_selected(GtkWidget*, gpointer) {
     gtk_clipboard_set_text(clipboard, copied.c_str(), (gint)copied.size());
     update_status_text(tr_full("已复制选中内容", "已複製選中內容", "Selected items copied"), TRUE);
 }
+
+void refresh_cookies_from_manager();
+void save_permissions();
+void refresh_permission_ui();
 
 void on_record_delete_selected(GtkWidget*, gpointer) {
     GtkListStore* store = current_pref_data_store();
@@ -2283,13 +2275,47 @@ void on_record_delete_selected(GtkWidget*, gpointer) {
         if (selected && index >= 0) indices.push_back(index);
         valid = gtk_tree_model_iter_next(GTK_TREE_MODEL(store), &iter);
     }
-    std::sort(indices.rbegin(), indices.rend());
-    for (int index : indices) {
-        if (pref_current_row == 4 && index < (int)history_list.size()) history_list.erase(history_list.begin() + index);
-        else if (pref_current_row == 5 && index < (int)bookmark_list.size()) bookmark_list.erase(bookmark_list.begin() + index);
+    if (indices.empty()) {
+        update_status_text(tr_full("请先勾选要删除的项目", "請先勾選要刪除的項目", "Select items to delete first"), TRUE);
+        return;
     }
-    if (pref_current_row == 4) { write_records(history_file, history_list); refresh_history_ui(); }
-    else if (pref_current_row == 5) { write_records(bookmark_file, bookmark_list); refresh_bookmark_ui(); update_navigation_state(); }
+    std::sort(indices.rbegin(), indices.rend());
+    if (pref_current_page == "history") {
+        for (int index : indices) {
+            if (index < (int)history_list.size()) history_list.erase(history_list.begin() + index);
+        }
+        write_records(history_file, history_list);
+        refresh_history_ui();
+    } else if (pref_current_page == "bookmarks") {
+        for (int index : indices) {
+            if (index < (int)bookmark_list.size()) bookmark_list.erase(bookmark_list.begin() + index);
+        }
+        write_records(bookmark_file, bookmark_list);
+        refresh_bookmark_ui();
+        update_navigation_state();
+    } else if (pref_current_page == "cookies") {
+        for (int index : indices) {
+            if (index >= 0 && index < (int)cached_cookies.size() && cached_cookies[index] && cookie_manager) {
+                webkit_cookie_manager_delete_cookie(cookie_manager, cached_cookies[index], NULL, NULL, NULL);
+            }
+        }
+        refresh_cookies_from_manager();
+        update_status_text(tr_full("已删除选中 Cookies", "已刪除選中 Cookies", "Selected cookies deleted"), TRUE);
+    } else if (pref_current_page == "permissions") {
+        for (int index : indices) {
+            if (index < (int)permission_list.size()) permission_list.erase(permission_list.begin() + index);
+        }
+        save_permissions();
+        refresh_permission_ui();
+        update_status_text(tr_full("已删除选中权限记录", "已刪除選中權限記錄", "Selected permissions deleted"), TRUE);
+    }
+}
+
+static void clear_cached_cookies() {
+    for (SoupCookie* c : cached_cookies) {
+        if (c) soup_cookie_free(c);
+    }
+    cached_cookies.clear();
 }
 
 void on_cookies_fetched(GObject* source_object, GAsyncResult* res, gpointer user_data) {
@@ -2305,14 +2331,28 @@ void on_cookies_fetched(GObject* source_object, GAsyncResult* res, gpointer user
         return;
     }
     gtk_list_store_clear(cookie_store);
+    clear_cached_cookies();
+    if (auto_clear_cache_on_exit) {
+        clear_dir_contents(base_dir + "/cache");
+    }
     if (cookies) {
         for (GList* l = cookies; l != nullptr; l = l->next) {
             SoupCookie* cookie = (SoupCookie*)l->data;
             const gchar* domain = soup_cookie_get_domain(cookie);
             const gchar* name = soup_cookie_get_name(cookie);
+            const gchar* cpath = soup_cookie_get_path(cookie);
+            const gchar* cval = soup_cookie_get_value(cookie);
+            std::string detail = std::string(cpath ? cpath : "/") + " | " + (cval ? cval : "");
+            int idx = (int)cached_cookies.size();
+            cached_cookies.push_back(soup_cookie_copy(cookie));
             GtkTreeIter iter;
             gtk_list_store_append(cookie_store, &iter);
-            gtk_list_store_set(cookie_store, &iter, 0, domain ? domain : "", 1, name ? name : "", -1);
+            gtk_list_store_set(cookie_store, &iter,
+                REC_TEXT, domain ? domain : "",
+                REC_URL, name ? name : "",
+                REC_TIME, detail.c_str(),
+                REC_SELECTED, FALSE,
+                REC_INDEX, idx, -1);
         }
         g_list_free_full(cookies, (GDestroyNotify)soup_cookie_free);
     }
@@ -2360,9 +2400,11 @@ void on_bookmark(GtkWidget* w, gpointer d) {
 void apply_page_zoom(GtkWidget* view);
 
 const char* get_current_preferences_url() {
-    if (pref_current_row == 4) return "about:history";
-    if (pref_current_row == 5) return "about:bookmarks";
-    if (pref_current_row == 6) return "about:about";
+    if (pref_current_page == "history") return "about:history";
+    if (pref_current_page == "bookmarks") return "about:bookmarks";
+    if (pref_current_page == "cookies") return "about:cookies";
+    if (pref_current_page == "permissions") return "about:permissions";
+    if (pref_current_page == "about") return "about:about";
     return "about:preferences";
 }
 
@@ -2740,59 +2782,12 @@ void on_url_entry_populate_popup(GtkEntry* entry, GtkWidget* popup, gpointer) {
     gtk_widget_show_all(popup);
 }
 
-void on_textview_populate_popup(GtkTextView* tv, GtkWidget* popup, gpointer) {
-    if (!tv || !GTK_IS_TEXT_VIEW(tv) || !popup || !GTK_IS_MENU_SHELL(popup)) return;
-    GList* children = gtk_container_get_children(GTK_CONTAINER(popup));
-    for (GList* l = children; l != nullptr; l = l->next) {
-        gtk_widget_destroy(GTK_WIDGET(l->data));
-    }
-    g_list_free(children);
-
-    GtkTextBuffer* buf = gtk_text_view_get_buffer(tv);
-    GtkTextIter s, e;
-    const gboolean has_sel = buf && gtk_text_buffer_get_selection_bounds(buf, &s, &e);
-    const gboolean has_text = buf && gtk_text_buffer_get_char_count(buf) > 0;
-
-    auto add_tv_item = [&](const char* zh, const char* zhtw, const char* en, gboolean sens, int op) {
-        GtkWidget* item = gtk_menu_item_new_with_label(tr_full(zh, zhtw, en));
-        gtk_widget_set_sensitive(item, sens);
-        g_object_set_data(G_OBJECT(item), "wb_tv_op", GINT_TO_POINTER(op));
-        g_signal_connect(item, "activate", G_CALLBACK(+[](GtkMenuItem* mi, gpointer data) {
-            GtkTextView* view = GTK_TEXT_VIEW(data);
-            if (!view || !GTK_IS_TEXT_VIEW(view)) return;
-            GtkTextBuffer* b = gtk_text_view_get_buffer(view);
-            GtkClipboard* cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
-            int code = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(mi), "wb_tv_op"));
-            if (code == 1) gtk_text_buffer_cut_clipboard(b, cb, TRUE);
-            else if (code == 2) gtk_text_buffer_copy_clipboard(b, cb);
-            else if (code == 3) gtk_text_buffer_paste_clipboard(b, cb, NULL, TRUE);
-            else if (code == 4) gtk_text_buffer_delete_selection(b, TRUE, TRUE);
-            else if (code == 5) {
-                GtkTextIter st;
-                GtkTextIter en_it;
-                gtk_text_buffer_get_bounds(b, &st, &en_it);
-                gtk_text_buffer_select_range(b, &st, &en_it);
-            }
-        }), tv);
-        gtk_menu_shell_append(GTK_MENU_SHELL(popup), item);
-    };
-
-    add_tv_item("剪切", "剪下", "Cut", has_sel, 1);
-    add_tv_item("复制", "複製", "Copy", has_sel, 2);
-    add_tv_item("粘贴", "貼上", "Paste", TRUE, 3);
-    add_tv_item("删除", "刪除", "Delete", has_sel, 4);
-    gtk_menu_shell_append(GTK_MENU_SHELL(popup), gtk_separator_menu_item_new());
-    add_tv_item("全选", "全選", "Select all", has_text, 5);
-    gtk_widget_show_all(popup);
-}
-
 void on_load_changed(WebKitWebView* web_view, WebKitLoadEvent load_event, gpointer user_data) {
     gboolean is_foreground = (GTK_WIDGET(web_view) == get_current_webview());
     if (is_foreground) update_navigation_state();
 
     if (load_event == WEBKIT_LOAD_STARTED) {
         clear_webview_sniffed_list(web_view);
-        g_object_set_data(G_OBJECT(web_view), "wb_load_committed", GINT_TO_POINTER(0));
         set_webview_visually_finished(web_view, false);
         set_webview_max_progress(web_view, 0.12);
         if (is_foreground) {
@@ -2803,7 +2798,6 @@ void on_load_changed(WebKitWebView* web_view, WebKitLoadEvent load_event, gpoint
     } else if (load_event == WEBKIT_LOAD_REDIRECTED) {
         if (is_foreground) update_status_text(tr_full("正在重定向...", "正在重新導向...", "Redirecting..."), FALSE);
     } else if (load_event == WEBKIT_LOAD_COMMITTED) {
-        g_object_set_data(G_OBJECT(web_view), "wb_load_committed", GINT_TO_POINTER(1));
         set_webview_max_progress(web_view, std::max(get_webview_max_progress(web_view), 0.25));
         if (is_foreground) {
             update_status_text(tr_full("等待响应...", "等待回應...", "Waiting for response..."), FALSE);
@@ -2887,8 +2881,8 @@ std::string error_code_name(GError* error) {
 }
 
 gboolean on_load_failed(WebKitWebView* web_view, WebKitLoadEvent load_event, const gchar* failing_uri, GError* error, gpointer user_data) {
-    if (error && g_error_matches(error, WEBKIT_PLUGIN_ERROR, WEBKIT_PLUGIN_ERROR_WILL_HANDLE_LOAD)) return TRUE;
-    if (error && g_error_matches(error, WEBKIT_PLUGIN_ERROR, WEBKIT_PLUGIN_ERROR_CANNOT_FIND_PLUGIN)) {
+    if (error && (g_error_matches(error, WEBKIT_PLUGIN_ERROR, WEBKIT_PLUGIN_ERROR_WILL_HANDLE_LOAD) ||
+                  g_error_matches(error, WEBKIT_PLUGIN_ERROR, WEBKIT_PLUGIN_ERROR_CANNOT_FIND_PLUGIN))) {
         return TRUE;
     }
     if (error && (g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED) ||
@@ -2988,6 +2982,11 @@ void on_url_activate(GtkWidget* widget, gpointer data) {
         open_preferences_tab("bookmarks");
         return;
     }
+    if (raw == "about:permissions") {
+        is_typing = FALSE;
+        open_preferences_tab("permissions");
+        return;
+    }
     if (raw == "about:cookies") {
         is_typing = FALSE;
         open_preferences_tab("cookies");
@@ -3052,10 +3051,12 @@ void apply_settings_to_webview(WebKitWebView* webview) {
     webkit_settings_set_enable_webgl(settings, webgl_enabled);
     webkit_settings_set_enable_smooth_scrolling(settings, smooth_scrolling_enabled);
     webkit_settings_set_auto_load_images(settings, auto_load_images);
-    webkit_settings_set_enable_dns_prefetching(settings, dns_prefetch_enabled);
     webkit_settings_set_enable_page_cache(settings, page_cache_enabled);
     webkit_settings_set_enable_webaudio(settings, webaudio_enabled);
     webkit_settings_set_enable_developer_extras(settings, developer_extras_enabled);
+    webkit_settings_set_enable_mediasource(settings, TRUE);
+    webkit_settings_set_enable_encrypted_media(settings, TRUE);
+    webkit_settings_set_enable_fullscreen(settings, TRUE);
     webkit_settings_set_enable_write_console_messages_to_stdout(settings, FALSE);
 }
 
@@ -3198,9 +3199,11 @@ void sync_tab_bar(int explicit_current) {
 
         bool is_pref = (strcmp(ptype, "preferences") == 0);
         if (is_pref) {
-            if (pref_current_row == 4) display_title = tr_full("历史记录", "歷史記錄", "History");
-            else if (pref_current_row == 5) display_title = tr_full("书签管理", "書籤管理", "Bookmarks");
-            else if (pref_current_row == 6) display_title = tr_full("关于 WebBrowser", "關於 WebBrowser", "About WebBrowser");
+            if (pref_current_page == "history") display_title = tr_full("历史记录", "歷史記錄", "History");
+            else if (pref_current_page == "bookmarks") display_title = tr_full("书签管理", "書籤管理", "Bookmarks");
+            else if (pref_current_page == "cookies") display_title = tr_full("Cookies 管理", "Cookies 管理", "Cookies");
+            else if (pref_current_page == "permissions") display_title = tr_full("网站权限管理", "網站權限管理", "Permissions");
+            else if (pref_current_page == "about") display_title = tr_full("关于 WebBrowser", "關於 WebBrowser", "About WebBrowser");
             else display_title = tr_full("设置", "設定", "Settings");
         } else {
             GtkWidget* wv = get_webview_from_page(page);
@@ -3218,7 +3221,7 @@ void sync_tab_bar(int explicit_current) {
         gtk_style_context_add_class(gtk_widget_get_style_context(tab_btn), "flat");
         GtkWidget* tab_inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
         if (is_pref) {
-            if (pref_current_row == 6) {
+            if (pref_current_page == "about") {
                 GdkPixbuf* logo_pb = gdk_pixbuf_new_from_file_at_scale(app_icon_path.c_str(), 14, 14, TRUE, NULL);
                 if (logo_pb) {
                     GtkWidget* logo_img = gtk_image_new_from_pixbuf(logo_pb);
@@ -3231,8 +3234,8 @@ void sync_tab_bar(int explicit_current) {
                 }
             } else {
                 IconType picon = ICON_SETTINGS;
-                if (pref_current_row == 4) picon = ICON_HISTORY;
-                else if (pref_current_row == 5) picon = ICON_BOOKMARKS;
+                if (pref_current_page == "history") picon = ICON_HISTORY;
+                else if (pref_current_page == "bookmarks") picon = ICON_BOOKMARKS;
                 gtk_box_pack_start(GTK_BOX(tab_inner), create_vector_icon(picon, 14), FALSE, FALSE, 0);
             }
         } else {
@@ -3301,61 +3304,89 @@ static std::string get_origin_from_uri(const char* raw_uri) {
 }
 
 static std::string permission_key_from_request(WebKitPermissionRequest* request) {
-    if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(request)) return "geolocation";
     if (WEBKIT_IS_NOTIFICATION_PERMISSION_REQUEST(request)) return "notifications";
-    if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
-        WebKitUserMediaPermissionRequest* um = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
-        const gboolean audio = webkit_user_media_permission_is_for_audio_device(um);
-        const gboolean video = webkit_user_media_permission_is_for_video_device(um);
-        if (audio && video) return "camera_mic";
-        if (video) return "camera";
-        if (audio) return "microphone";
-        return "media";
-    }
-    if (WEBKIT_IS_DEVICE_INFO_PERMISSION_REQUEST(request)) return "device_info";
     if (WEBKIT_IS_MEDIA_KEY_SYSTEM_PERMISSION_REQUEST(request)) return "drm";
 #ifdef WEBKIT_IS_POINTER_LOCK_PERMISSION_REQUEST
     if (WEBKIT_IS_POINTER_LOCK_PERMISSION_REQUEST(request)) return "pointer_lock";
 #endif
-    return "other";
+#ifdef WEBKIT_IS_CLIPBOARD_PERMISSION_REQUEST
+    if (WEBKIT_IS_CLIPBOARD_PERMISSION_REQUEST(request)) return "clipboard";
+#endif
+#ifdef WEBKIT_IS_WEBSITE_DATA_ACCESS_PERMISSION_REQUEST
+    if (WEBKIT_IS_WEBSITE_DATA_ACCESS_PERMISSION_REQUEST(request)) return "storage_access";
+#endif
+    return "";
 }
 
 static std::string permission_key_display(const std::string& key) {
-    if (key == "geolocation") return tr_full("位置信息", "位置資訊", "Location");
     if (key == "notifications") return tr_full("桌面通知", "桌面通知", "Notifications");
-    if (key == "camera_mic") return tr_full("麦克风与摄像头", "麥克風與攝影機", "Microphone & Camera");
-    if (key == "camera") return tr_full("摄像头", "攝影機", "Camera");
-    if (key == "microphone") return tr_full("麦克风", "麥克風", "Microphone");
-    if (key == "media") return tr_full("媒体设备", "媒體裝置", "Media devices");
-    if (key == "device_info") return tr_full("媒体设备列表", "媒體裝置列表", "Media device list");
     if (key == "drm") return tr_full("受保护媒体 (DRM)", "受保護媒體 (DRM)", "Protected media (DRM)");
     if (key == "pointer_lock") return tr_full("鼠标锁定", "滑鼠鎖定", "Pointer lock");
-    return tr_full("其他权限", "其他權限", "Other permission");
+    if (key == "clipboard") return tr_full("剪贴板读写", "剪貼簿讀寫", "Clipboard access");
+    if (key == "storage_access") return tr_full("跨站数据访问", "跨站資料存取", "Cross-site storage access");
+    return key;
+}
+
+static std::string normalize_origin_key(const std::string& raw_origin) {
+    std::string s = trim_whitespace(raw_origin);
+    if (s.empty()) return "";
+    size_t scheme_pos = s.find("://");
+    if (scheme_pos != std::string::npos) {
+        std::string scheme = to_lower_ascii(s.substr(0, scheme_pos));
+        size_t host_start = scheme_pos + 3;
+        size_t path_start = s.find('/', host_start);
+        std::string authority = (path_start != std::string::npos)
+            ? s.substr(host_start, path_start - host_start)
+            : s.substr(host_start);
+        authority = to_lower_ascii(trim_whitespace(authority));
+        if (authority.empty()) return "";
+        return scheme + "://" + authority;
+    }
+    return to_lower_ascii(s);
 }
 
 void load_permissions() {
     permission_list.clear();
+    ensure_dir_recursive(base_dir + "/permissions");
     FILE* f = fopen(permissions_file.c_str(), "r");
     if (!f) return;
     char buf[4096];
     while (fgets(buf, sizeof(buf), f)) {
         std::string line(buf);
         while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        if (trim_whitespace(line).empty()) continue;
+
         size_t p1 = line.find('|');
         if (p1 == std::string::npos) continue;
         size_t p2 = line.find('|', p1 + 1);
         if (p2 == std::string::npos) continue;
         size_t p3 = line.find('|', p2 + 1);
         if (p3 == std::string::npos) continue;
+
+        size_t p4 = line.find('|', p3 + 1);
+        std::string ts = (p4 == std::string::npos) ? line.substr(p3 + 1) : line.substr(p3 + 1, p4 - p3 - 1);
+        int hits = (p4 == std::string::npos) ? 1 : std::max(1, atoi(line.substr(p4 + 1).c_str()));
+
         PermissionItem item{
-            line.substr(0, p1),
-            line.substr(p1 + 1, p2 - p1 - 1),
-            line.substr(p2 + 1, p3 - p2 - 1),
-            line.substr(p3 + 1)
+            normalize_origin_key(line.substr(0, p1)),
+            trim_whitespace(line.substr(p1 + 1, p2 - p1 - 1)),
+            trim_whitespace(line.substr(p2 + 1, p3 - p2 - 1)),
+            trim_whitespace(ts).empty() ? now_time_string() : trim_whitespace(ts),
+            hits
         };
         if (!item.origin.empty() && !item.perm_key.empty() &&
             (item.decision == "allow" || item.decision == "deny")) {
-            permission_list.push_back(item);
+            bool merged = false;
+            for (auto& existing : permission_list) {
+                if (existing.origin == item.origin && existing.perm_key == item.perm_key) {
+                    existing.decision = item.decision;
+                    existing.time = item.time;
+                    existing.hit_count = std::max(existing.hit_count, item.hit_count);
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) permission_list.push_back(item);
         }
     }
     fclose(f);
@@ -3366,12 +3397,14 @@ void save_permissions() {
     FILE* f = fopen(permissions_file.c_str(), "w");
     if (!f) return;
     for (const auto& item : permission_list) {
-        fprintf(f, "%s|%s|%s|%s\n",
+        fprintf(f, "%s|%s|%s|%s|%d\n",
             sanitize_field(item.origin).c_str(),
             sanitize_field(item.perm_key).c_str(),
             sanitize_field(item.decision).c_str(),
-            sanitize_field(item.time).c_str());
+            sanitize_field(item.time).c_str(),
+            std::max(1, item.hit_count));
     }
+    fflush(f);
     fclose(f);
 }
 
@@ -3382,91 +3415,124 @@ void refresh_permission_ui() {
         const auto& item = permission_list[i];
         GtkTreeIter iter;
         gtk_list_store_append(perm_store, &iter);
-        const char* status_text = (item.decision == "allow")
-            ? tr_full("允许", "允許", "Allow")
-            : tr_full("拒绝", "拒絕", "Deny");
+        std::string site_perm = item.origin + "  [" + permission_key_display(item.perm_key) + "]";
+        std::string status_text = (item.decision == "allow")
+            ? std::string(tr_full("允许", "允許", "Allow")) + " (" + std::to_string(std::max(1, item.hit_count)) + ")"
+            : std::string(tr_full("拒绝", "拒絕", "Deny")) + " (" + std::to_string(std::max(1, item.hit_count)) + ")";
         gtk_list_store_set(perm_store, &iter,
-            0, item.origin.c_str(),
-            1, permission_key_display(item.perm_key).c_str(),
-            2, status_text,
-            3, item.time.c_str(),
-            4, i,
+            REC_TEXT, site_perm.c_str(),
+            REC_URL, status_text.c_str(),
+            REC_TIME, item.time.c_str(),
+            REC_SELECTED, FALSE,
+            REC_INDEX, i,
             -1);
     }
 }
 
-void set_site_permission(const std::string& origin, const std::string& perm_key, const std::string& decision) {
-    if (origin.empty() || perm_key.empty()) return;
+void set_site_permission(const std::string& origin, const std::string& perm_key, const std::string& decision, int hit_delta = 0) {
+    std::string norm_origin = normalize_origin_key(origin);
+    if (norm_origin.empty() || perm_key.empty()) return;
     std::string ts = now_time_string();
     bool updated = false;
     for (auto& item : permission_list) {
-        if (item.origin == origin && item.perm_key == perm_key) {
+        if (item.origin == norm_origin && item.perm_key == perm_key) {
             item.decision = decision;
             item.time = ts;
+            item.hit_count = std::max(1, item.hit_count + hit_delta);
             updated = true;
             break;
         }
     }
     if (!updated) {
-        permission_list.push_back({origin, perm_key, decision, ts});
+        permission_list.push_back({norm_origin, perm_key, decision, ts, std::max(1, 1 + hit_delta)});
     }
     save_permissions();
     refresh_permission_ui();
 }
 
-static std::string describe_permission_request(WebKitPermissionRequest* request) {
-    if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(request)) {
-        return tr_full("获取您的地理位置信息", "取得您的地理位置資訊", "access your location");
-    }
-    if (WEBKIT_IS_NOTIFICATION_PERMISSION_REQUEST(request)) {
-        return tr_full("向您发送桌面通知", "向您發送桌面通知", "show notifications");
-    }
-    if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
-        WebKitUserMediaPermissionRequest* um = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
-        const gboolean audio = webkit_user_media_permission_is_for_audio_device(um);
-        const gboolean video = webkit_user_media_permission_is_for_video_device(um);
-        if (audio && video) {
-            return tr_full("使用您的麦克风和摄像头", "使用您的麥克風與攝影機", "use your microphone and camera");
-        }
-        if (video) {
-            return tr_full("使用您的摄像头", "使用您的攝影機", "use your camera");
-        }
-        if (audio) {
-            return tr_full("使用您的麦克风", "使用您的麥克風", "use your microphone");
-        }
-        return tr_full("访问媒体设备", "存取媒體裝置", "access media devices");
-    }
-    if (WEBKIT_IS_DEVICE_INFO_PERMISSION_REQUEST(request)) {
-        return tr_full("读取媒体设备列表", "讀取媒體裝置列表", "list your media devices");
-    }
-    if (WEBKIT_IS_MEDIA_KEY_SYSTEM_PERMISSION_REQUEST(request)) {
-        return tr_full("播放受保护的媒体内容 (DRM)", "播放受保護的媒體內容 (DRM)", "play protected media content (DRM)");
-    }
-#ifdef WEBKIT_IS_POINTER_LOCK_PERMISSION_REQUEST
-    if (WEBKIT_IS_POINTER_LOCK_PERMISSION_REQUEST(request)) {
-        return tr_full("锁定鼠标指针", "鎖定滑鼠指標", "lock your mouse pointer");
-    }
-#endif
-    return tr_full("请求特殊浏览器权限", "請求特殊瀏覽器權限", "request a browser permission");
+static std::string describe_permission_request(const std::string& key) {
+    if (key == "notifications") return tr_full("向您发送桌面通知", "向您發送桌面通知", "show notifications");
+    if (key == "drm") return tr_full("播放受保护的媒体内容 (DRM)", "播放受保護的媒體內容 (DRM)", "play protected media content (DRM)");
+    if (key == "pointer_lock") return tr_full("锁定鼠标指针", "鎖定滑鼠指標", "lock your mouse pointer");
+    if (key == "clipboard") return tr_full("读取或写入您的剪贴板", "讀取或寫入您的剪貼簿", "access your clipboard");
+    if (key == "storage_access") return tr_full("访问跨站存储数据 (Cookies)", "存取跨站儲存資料 (Cookies)", "access cross-site storage (Cookies)");
+    return "";
 }
 
-struct PermDialogData {
+struct PendingPermRequest {
     WebKitPermissionRequest* request;
-    GtkWidget* remember_check;
     std::string origin;
     std::string perm_key;
+    std::string site_display;
+    std::string perm_desc;
 };
+static std::vector<PendingPermRequest> pending_perm_queue;
+
+static void show_next_permission_overlay() {
+    if (!perm_overlay_card || pending_perm_queue.empty()) {
+        if (perm_overlay_card) gtk_widget_hide(perm_overlay_card);
+        return;
+    }
+    const auto& cur = pending_perm_queue.front();
+    if (perm_overlay_title) {
+        gtk_label_set_text(GTK_LABEL(perm_overlay_title), tr_full("网站权限请求", "網站權限請求", "Website Permission Request"));
+    }
+    if (perm_overlay_msg) {
+        std::string msg = cur.site_display + "\n" + tr_full("请求权限：", "請求權限：", "Requests permission to: ") + cur.perm_desc;
+        gtk_label_set_text(GTK_LABEL(perm_overlay_msg), msg.c_str());
+    }
+    if (perm_overlay_remember) {
+        gtk_button_set_label(GTK_BUTTON(perm_overlay_remember), tr_full("记住此网站的决定", "記住此網站的決定", "Remember this decision for this site"));
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(perm_overlay_remember), TRUE);
+    }
+    gtk_widget_show(perm_overlay_card);
+}
+
+static void resolve_current_permission_overlay(bool allowed) {
+    if (pending_perm_queue.empty()) {
+        if (perm_overlay_card) gtk_widget_hide(perm_overlay_card);
+        return;
+    }
+    PendingPermRequest cur = pending_perm_queue.front();
+    pending_perm_queue.erase(pending_perm_queue.begin());
+
+    const bool remember = perm_overlay_remember && GTK_IS_TOGGLE_BUTTON(perm_overlay_remember)
+        ? gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(perm_overlay_remember))
+        : false;
+
+    if (cur.request) {
+        if (allowed) {
+            webkit_permission_request_allow(cur.request);
+            update_status_text(tr_full("已允许网站权限", "已允許網站權限", "Permission allowed"), TRUE);
+        } else {
+            webkit_permission_request_deny(cur.request);
+            update_status_text(tr_full("已拒绝网站权限", "已拒絕網站權限", "Permission denied"), TRUE);
+        }
+        g_object_unref(cur.request);
+    }
+    if (remember && !cur.origin.empty()) {
+        set_site_permission(cur.origin, cur.perm_key, allowed ? "allow" : "deny");
+    }
+    show_next_permission_overlay();
+}
 
 gboolean on_permission_request(WebKitWebView* web_view, WebKitPermissionRequest* request, gpointer) {
     if (!request || !WEBKIT_IS_PERMISSION_REQUEST(request)) return FALSE;
 
+    std::string perm_key = permission_key_from_request(request);
+    if (perm_key.empty()) return FALSE;
+
     const gchar* raw_uri = web_view ? webkit_web_view_get_uri(web_view) : nullptr;
     std::string origin = get_origin_from_uri(raw_uri);
-    std::string perm_key = permission_key_from_request(request);
 
-    if (!origin.empty()) {
-        for (const auto& item : permission_list) {
-            if (item.origin == origin && item.perm_key == perm_key) {
+    std::string norm_origin = normalize_origin_key(origin);
+    if (!norm_origin.empty()) {
+        for (auto& item : permission_list) {
+            if (item.origin == norm_origin && item.perm_key == perm_key) {
+                item.hit_count = std::max(1, item.hit_count + 1);
+                item.time = now_time_string();
+                save_permissions();
+                refresh_permission_ui();
                 if (item.decision == "allow") {
                     webkit_permission_request_allow(request);
                 } else {
@@ -3479,64 +3545,20 @@ gboolean on_permission_request(WebKitWebView* web_view, WebKitPermissionRequest*
 
     if (permission_policy == "deny") {
         webkit_permission_request_deny(request);
+        if (!norm_origin.empty()) {
+            set_site_permission(norm_origin, perm_key, "deny", 0);
+        }
         return TRUE;
     }
 
     std::string site = !origin.empty() ? origin : ((raw_uri && *raw_uri) ? raw_uri : tr_full("当前网页", "目前網頁", "This website"));
-    if (site.size() > 80) site = site.substr(0, 77) + "...";
+    if (site.size() > 72) site = site.substr(0, 69) + "...";
+    std::string perm_desc = describe_permission_request(perm_key);
 
-    std::string perm_desc = describe_permission_request(request);
-    std::string msg = site + "\n\n" + tr_full("请求权限：", "請求權限：", "Requests permission to: ") + perm_desc;
-
-    GtkWidget* dialog = gtk_message_dialog_new(
-        main_window ? GTK_WINDOW(main_window) : NULL,
-        (GtkDialogFlags)(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
-        GTK_MESSAGE_QUESTION,
-        GTK_BUTTONS_NONE,
-        "%s",
-        tr_full("网站权限请求", "網站權限請求", "Website Permission Request")
-    );
-    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog), "%s", msg.c_str());
-
-    GtkWidget* remember_check = gtk_check_button_new_with_label(
-        tr_full("记住此网站的决定", "記住此網站的決定", "Remember this decision for this site"));
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(remember_check), TRUE);
-    gtk_widget_set_margin_start(remember_check, 18);
-    gtk_widget_set_margin_end(remember_check, 18);
-    GtkWidget* content_area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
-    gtk_box_pack_start(GTK_BOX(content_area), remember_check, FALSE, FALSE, 4);
-
-    gtk_dialog_add_button(GTK_DIALOG(dialog), tr_full("拒绝", "拒絕", "Deny"), GTK_RESPONSE_REJECT);
-    GtkWidget* allow_btn = gtk_dialog_add_button(GTK_DIALOG(dialog), tr_full("允许", "允許", "Allow"), GTK_RESPONSE_ACCEPT);
-    gtk_style_context_add_class(gtk_widget_get_style_context(allow_btn), "suggested-action");
-
-    auto* pdata = new PermDialogData{WEBKIT_PERMISSION_REQUEST(g_object_ref(request)), remember_check, origin, perm_key};
-    g_signal_connect_data(dialog, "response", G_CALLBACK(+[](GtkDialog* dlg, gint response_id, gpointer data) {
-        auto* pd = static_cast<PermDialogData*>(data);
-        const bool allowed = (response_id == GTK_RESPONSE_ACCEPT);
-        const bool remember = pd->remember_check && GTK_IS_TOGGLE_BUTTON(pd->remember_check)
-            ? gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pd->remember_check))
-            : false;
-        if (allowed) {
-            webkit_permission_request_allow(pd->request);
-            update_status_text(tr_full("已允许网站权限", "已允許網站權限", "Permission allowed"), TRUE);
-        } else {
-            webkit_permission_request_deny(pd->request);
-            update_status_text(tr_full("已拒绝网站权限", "已拒絕網站權限", "Permission denied"), TRUE);
-        }
-        if (remember && !pd->origin.empty()) {
-            set_site_permission(pd->origin, pd->perm_key, allowed ? "allow" : "deny");
-        }
-        gtk_widget_destroy(GTK_WIDGET(dlg));
-    }), pdata, +[](gpointer data, GClosure*) {
-        auto* pd = static_cast<PermDialogData*>(data);
-        if (pd) {
-            if (pd->request) g_object_unref(pd->request);
-            delete pd;
-        }
-    }, (GConnectFlags)0);
-
-    gtk_widget_show_all(dialog);
+    pending_perm_queue.push_back({WEBKIT_PERMISSION_REQUEST(g_object_ref(request)), origin, perm_key, site, perm_desc});
+    if (pending_perm_queue.size() == 1) {
+        show_next_permission_overlay();
+    }
     return TRUE;
 }
 
@@ -3555,6 +3577,18 @@ void add_tab(const char* url) {
     apply_settings_to_webview(WEBKIT_WEB_VIEW(webview));
 
     g_signal_connect(webview, "permission-request", G_CALLBACK(on_permission_request), NULL);
+    g_signal_connect(webview, "enter-fullscreen", G_CALLBACK(+[](WebKitWebView*, gpointer) -> gboolean {
+        if (tab_strip_scroll) gtk_widget_hide(tab_strip_scroll);
+        if (nav_toolbar) gtk_widget_hide(nav_toolbar);
+        if (main_window) gtk_window_fullscreen(GTK_WINDOW(main_window));
+        return FALSE;
+    }), NULL);
+    g_signal_connect(webview, "leave-fullscreen", G_CALLBACK(+[](WebKitWebView*, gpointer) -> gboolean {
+        if (main_window) gtk_window_unfullscreen(GTK_WINDOW(main_window));
+        if (tab_strip_scroll) gtk_widget_show(tab_strip_scroll);
+        if (nav_toolbar) gtk_widget_show(nav_toolbar);
+        return FALSE;
+    }), NULL);
     g_signal_connect(webview, "load-changed", G_CALLBACK(on_load_changed), NULL);
     g_signal_connect(webview, "load-failed", G_CALLBACK(on_load_failed), NULL);
     g_signal_connect(webview, "web-process-terminated", G_CALLBACK(on_web_process_terminated), NULL);
@@ -3599,6 +3633,11 @@ static std::string get_pref_ad_buffer_text() {
     std::string res = txt ? txt : "";
     g_free(txt);
     return res;
+}
+
+static gboolean on_combo_ignore_scroll(GtkWidget* widget, GdkEventScroll*, gpointer) {
+    g_signal_stop_emission_by_name(widget, "scroll-event");
+    return FALSE;
 }
 
 void update_pref_action_bars_visibility() {
@@ -3649,11 +3688,11 @@ void update_pref_action_bars_visibility() {
         if (pref_webgl_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_webgl_check)) != webgl_enabled) dirty = true;
         if (pref_smooth_scroll_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_smooth_scroll_check)) != smooth_scrolling_enabled) dirty = true;
         if (pref_auto_images_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_auto_images_check)) != auto_load_images) dirty = true;
-        if (pref_dns_prefetch_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_dns_prefetch_check)) != dns_prefetch_enabled) dirty = true;
         if (pref_page_cache_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_page_cache_check)) != page_cache_enabled) dirty = true;
         if (pref_webaudio_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_webaudio_check)) != webaudio_enabled) dirty = true;
         if (pref_inspector_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_inspector_check)) != developer_extras_enabled) dirty = true;
         if (pref_sniffer_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_sniffer_check)) != resource_sniffer_enabled) dirty = true;
+        if (pref_auto_clear_cache_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_auto_clear_cache_check)) != auto_clear_cache_on_exit) dirty = true;
         gtk_widget_set_visible(pref_dev_action_bar, dirty);
     }
 }
@@ -3679,11 +3718,11 @@ void reset_all_pref_drafts() {
     if (pref_webgl_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_webgl_check), webgl_enabled);
     if (pref_smooth_scroll_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_smooth_scroll_check), smooth_scrolling_enabled);
     if (pref_auto_images_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_auto_images_check), auto_load_images);
-    if (pref_dns_prefetch_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_dns_prefetch_check), dns_prefetch_enabled);
     if (pref_page_cache_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_page_cache_check), page_cache_enabled);
     if (pref_webaudio_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_webaudio_check), webaudio_enabled);
     if (pref_inspector_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_inspector_check), developer_extras_enabled);
     if (pref_sniffer_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_sniffer_check), resource_sniffer_enabled);
+    if (pref_auto_clear_cache_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_auto_clear_cache_check), auto_clear_cache_on_exit);
     pref_syncing_ui = false;
     update_pref_action_bars_visibility();
 }
@@ -3751,12 +3790,11 @@ void on_back(GtkWidget* w, gpointer d) {
     GtkWidget* cur_page = get_current_page_widget();
     const char* ptype = get_page_type(cur_page);
     if (strcmp(ptype, "preferences") == 0 && preferences_sidebar && !pref_back_stack.empty()) {
-        int prev = pref_back_stack.back();
+        std::string prev = pref_back_stack.back();
         pref_back_stack.pop_back();
-        if (pref_current_row >= 0) pref_forward_stack.push_back(pref_current_row);
+        if (!pref_current_page.empty()) pref_forward_stack.push_back(pref_current_page);
         pref_navigating_history = true;
-        GtkListBoxRow* r = gtk_list_box_get_row_at_index(GTK_LIST_BOX(preferences_sidebar), prev);
-        if (r) gtk_list_box_select_row(GTK_LIST_BOX(preferences_sidebar), r);
+        open_preferences_tab(prev.c_str());
         pref_navigating_history = false;
         update_navigation_state();
         return;
@@ -3770,12 +3808,11 @@ void on_forward(GtkWidget* w, gpointer d) {
     GtkWidget* cur_page = get_current_page_widget();
     const char* ptype = get_page_type(cur_page);
     if (strcmp(ptype, "preferences") == 0 && preferences_sidebar && !pref_forward_stack.empty()) {
-        int next = pref_forward_stack.back();
+        std::string next = pref_forward_stack.back();
         pref_forward_stack.pop_back();
-        if (pref_current_row >= 0) pref_back_stack.push_back(pref_current_row);
+        if (!pref_current_page.empty()) pref_back_stack.push_back(pref_current_page);
         pref_navigating_history = true;
-        GtkListBoxRow* r = gtk_list_box_get_row_at_index(GTK_LIST_BOX(preferences_sidebar), next);
-        if (r) gtk_list_box_select_row(GTK_LIST_BOX(preferences_sidebar), r);
+        open_preferences_tab(next.c_str());
         pref_navigating_history = false;
         update_navigation_state();
         return;
@@ -3897,26 +3934,58 @@ void rebuild_search_engines_ui() {
 void open_preferences_tab(const char* section_name) {
     if (!notebook || !GTK_IS_NOTEBOOK(notebook)) return;
 
-    auto section_to_index = [](const char* sec) -> int {
-        if (!sec) return 0;
-        if (strcmp(sec, "search") == 0) return 1;
-        if (strcmp(sec, "privacy") == 0) return 2;
-        if (strcmp(sec, "developer") == 0 || strcmp(sec, "advanced") == 0 || strcmp(sec, "sniffer") == 0) return 3;
-        if (strcmp(sec, "cookies") == 0) return 2;
-        if (strcmp(sec, "history") == 0) return 4;
-        if (strcmp(sec, "bookmarks") == 0) return 5;
-        if (strcmp(sec, "about") == 0) return 6;
+    auto normalize_section = [](const char* sec) -> std::string {
+        if (!sec || !*sec) return "general";
+        if (strcmp(sec, "advanced") == 0 || strcmp(sec, "sniffer") == 0) return "developer";
+        return sec;
+    };
+    auto section_to_sidebar_index = [](const std::string& page) -> int {
+        if (page == "search") return 1;
+        if (page == "privacy" || page == "history" || page == "bookmarks" || page == "cookies" || page == "permissions") return 2;
+        if (page == "developer") return 3;
+        if (page == "about") return 4;
         return 0;
+    };
+    auto switch_pref_subpage = [&](const std::string& target) {
+        if (!preferences_stack) return;
+        reset_all_pref_drafts();
+        if (!pref_navigating_history && !pref_current_page.empty() && pref_current_page != target) {
+            pref_back_stack.push_back(pref_current_page);
+            pref_forward_stack.clear();
+        }
+        pref_current_page = target;
+        if (preferences_sidebar) {
+            int row_idx = section_to_sidebar_index(target);
+            GtkListBoxRow* r = gtk_list_box_get_row_at_index(GTK_LIST_BOX(preferences_sidebar), row_idx);
+            if (r && gtk_list_box_get_selected_row(GTK_LIST_BOX(preferences_sidebar)) != r) {
+                pref_navigating_history = true;
+                gtk_list_box_select_row(GTK_LIST_BOX(preferences_sidebar), r);
+                pref_navigating_history = false;
+            }
+        }
+        if (target == "cookies") refresh_cookies_from_manager();
+        if (target == "permissions") refresh_permission_ui();
+        gtk_stack_set_visible_child_name(GTK_STACK(preferences_stack), target.c_str());
+        if (pref_right_scroll && GTK_IS_SCROLLED_WINDOW(pref_right_scroll)) {
+            GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(pref_right_scroll));
+            if (vadj) gtk_adjustment_set_value(vadj, 0.0);
+        }
+        const bool is_data = (target == "history" || target == "bookmarks" || target == "cookies" || target == "permissions");
+        if (pref_data_toolbar) gtk_widget_set_visible(pref_data_toolbar, is_data);
+        set_record_multi_mode(false);
+        if (url_entry && GTK_IS_ENTRY(url_entry) && get_current_page_widget() == preferences_page) {
+            gtk_entry_set_text(GTK_ENTRY(url_entry), get_current_preferences_url());
+        }
+        sync_tab_bar();
+        update_navigation_state();
     };
 
     if (preferences_page) {
         gint idx = gtk_notebook_page_num(GTK_NOTEBOOK(notebook), preferences_page);
         if (idx >= 0) {
             gtk_notebook_set_current_page(GTK_NOTEBOOK(notebook), idx);
-            if (section_name && preferences_sidebar) {
-                int row_idx = section_to_index(section_name);
-                GtkListBoxRow* r = gtk_list_box_get_row_at_index(GTK_LIST_BOX(preferences_sidebar), row_idx);
-                if (r) gtk_list_box_select_row(GTK_LIST_BOX(preferences_sidebar), r);
+            if (section_name) {
+                switch_pref_subpage(normalize_section(section_name));
             }
             return;
         }
@@ -3924,13 +3993,13 @@ void open_preferences_tab(const char* section_name) {
 
     pref_back_stack.clear();
     pref_forward_stack.clear();
-    pref_current_row = -1;
+    pref_current_page = "general";
     pref_navigating_history = false;
 
     preferences_page = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     g_object_set_data(G_OBJECT(preferences_page), "wb_page_type", (gpointer)"preferences");
 
-    // 左侧 Firefox 设置分类边栏（常规、搜索、隐私与安全、高级与开发者、历史记录、书签管理、Cookies、关于 WebBrowser）
+    // 左侧分类边栏（常规、搜索、隐私与安全、高级、关于 WebBrowser）
     preferences_sidebar = gtk_list_box_new();
     gtk_widget_set_size_request(preferences_sidebar, 195, -1);
     gtk_style_context_add_class(gtk_widget_get_style_context(preferences_sidebar), "fx-sidebar");
@@ -3939,11 +4008,9 @@ void open_preferences_tab(const char* section_name) {
         tr_full("搜索", "搜尋", "Search"),
         tr_full("隐私与安全", "隱私與安全", "Privacy & Security"),
         tr_full("高级", "進階", "Advanced"),
-        tr_full("历史记录", "歷史記錄", "History"),
-        tr_full("书签管理", "書籤管理", "Bookmarks"),
         tr_full("关于 WebBrowser", "關於 WebBrowser", "About WebBrowser")
     };
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 5; ++i) {
         GtkWidget* r = gtk_list_box_row_new();
         GtkWidget* lbl = gtk_label_new(cats[i]);
         gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
@@ -3955,6 +4022,7 @@ void open_preferences_tab(const char* section_name) {
     // 右侧可滚动设置内容区
     read_records(history_file, history_list);
     read_records(bookmark_file, bookmark_list);
+    load_permissions();
     record_multi_mode = false;
     record_selection_columns.clear();
 
@@ -3973,6 +4041,12 @@ void open_preferences_tab(const char* section_name) {
     gtk_widget_set_can_focus(record_invert_button, FALSE);
     gtk_widget_set_can_focus(record_delete_button, FALSE);
     gtk_widget_set_can_focus(record_copy_button, FALSE);
+    pref_back_to_privacy_btn = gtk_button_new_with_label(tr_full("← 返回隐私与安全", "← 返回隱私與安全", "← Back to Privacy"));
+    gtk_widget_set_can_focus(pref_back_to_privacy_btn, FALSE);
+    g_signal_connect(pref_back_to_privacy_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        open_preferences_tab("privacy");
+    }), NULL);
+    gtk_box_pack_start(GTK_BOX(pref_data_toolbar), pref_back_to_privacy_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(pref_data_toolbar), record_multi_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(pref_data_toolbar), record_select_all_button, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(pref_data_toolbar), record_invert_button, FALSE, FALSE, 0);
@@ -3981,16 +4055,15 @@ void open_preferences_tab(const char* section_name) {
     gtk_box_pack_start(GTK_BOX(right_container), pref_data_toolbar, FALSE, FALSE, 0);
 
     pref_right_scroll = gtk_scrolled_window_new(NULL, NULL);
-    GtkWidget* right_scroll = pref_right_scroll;
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(right_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    gtk_widget_set_hexpand(right_scroll, TRUE);
-    gtk_widget_set_vexpand(right_scroll, TRUE);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(pref_right_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_hexpand(pref_right_scroll, TRUE);
+    gtk_widget_set_vexpand(pref_right_scroll, TRUE);
     preferences_stack = gtk_stack_new();
     gtk_stack_set_vhomogeneous(GTK_STACK(preferences_stack), FALSE);
     gtk_stack_set_hhomogeneous(GTK_STACK(preferences_stack), FALSE);
     gtk_container_set_border_width(GTK_CONTAINER(preferences_stack), 20);
-    gtk_container_add(GTK_CONTAINER(right_scroll), preferences_stack);
-    gtk_box_pack_start(GTK_BOX(right_container), right_scroll, TRUE, TRUE, 0);
+    gtk_container_add(GTK_CONTAINER(pref_right_scroll), preferences_stack);
+    gtk_box_pack_start(GTK_BOX(right_container), pref_right_scroll, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(preferences_page), right_container, TRUE, TRUE, 0);
 
     g_signal_connect(record_multi_button, "clicked", G_CALLBACK(on_record_multi), NULL);
@@ -4015,6 +4088,7 @@ void open_preferences_tab(const char* section_name) {
     GtkWidget* theme_label = gtk_label_new(tr_full("网站外观（标准深浅色）", "網站外觀（標準深淺色）", "Website appearance"));
     gtk_widget_set_halign(theme_label, GTK_ALIGN_START);
     pref_theme_combo = gtk_combo_box_text_new();
+    g_signal_connect(pref_theme_combo, "scroll-event", G_CALLBACK(on_combo_ignore_scroll), NULL);
     gtk_widget_set_halign(pref_theme_combo, GTK_ALIGN_START);
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_theme_combo), "light", tr_full("浅色", "淺色", "Light"));
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_theme_combo), "dark", tr_full("深色", "深色", "Dark"));
@@ -4028,6 +4102,7 @@ void open_preferences_tab(const char* section_name) {
     GtkWidget* lang_label = gtk_label_new(tr_full("语言", "語言", "Language"));
     gtk_widget_set_halign(lang_label, GTK_ALIGN_START);
     pref_lang_combo = gtk_combo_box_text_new();
+    g_signal_connect(pref_lang_combo, "scroll-event", G_CALLBACK(on_combo_ignore_scroll), NULL);
     gtk_widget_set_halign(pref_lang_combo, GTK_ALIGN_START);
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_lang_combo), "zh", "简体中文");
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_lang_combo), "zh-TW", "繁體中文");
@@ -4062,7 +4137,9 @@ void open_preferences_tab(const char* section_name) {
     pref_download_dir_entry = gtk_entry_new();
     gtk_widget_set_hexpand(pref_download_dir_entry, TRUE);
     gtk_entry_set_text(GTK_ENTRY(pref_download_dir_entry), download_dir.c_str());
-    g_signal_connect(pref_download_dir_entry, "populate-popup", G_CALLBACK(on_url_entry_populate_popup), NULL);
+    g_signal_connect(pref_download_dir_entry, "button-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventButton* ev, gpointer) -> gboolean {
+        return ev && ev->button == 3;
+    }), NULL);
     g_signal_connect(pref_download_dir_entry, "changed", G_CALLBACK(+[](GtkEditable*, gpointer) {
         if (!pref_syncing_ui) update_pref_action_bars_visibility();
     }), NULL);
@@ -4099,7 +4176,7 @@ void open_preferences_tab(const char* section_name) {
     GtkWidget* backup_hdr = gtk_label_new(tr_full("用户数据备份与恢复", "使用者資料備份與還原", "User Data Backup & Restore"));
     gtk_style_context_add_class(gtk_widget_get_style_context(backup_hdr), "fx-section-title");
     gtk_label_set_xalign(GTK_LABEL(backup_hdr), 0.0f);
-    GtkWidget* backup_desc = gtk_label_new(tr_full("导出内容：历史记录、书签、设置、自定义搜索引擎及广告拦截规则（保存至下载目录）。", "匯出內容：歷史記錄、書籤、設定、自訂搜尋引擎及廣告攔截規則（儲存至下載目錄）。", "Exports history, bookmarks, settings, custom search engines, and adblock rules to your download folder."));
+    GtkWidget* backup_desc = gtk_label_new(tr_full("导出内容：历史记录、书签、网站权限、设置、自定义搜索引擎及广告拦截规则（保存至下载目录）。", "匯出內容：歷史記錄、書籤、網站權限、設定、自訂搜尋引擎及廣告攔截規則（儲存至下載目錄）。", "Exports history, bookmarks, site permissions, settings, custom search engines, and adblock rules to your download folder."));
     gtk_label_set_xalign(GTK_LABEL(backup_desc), 0.0f);
     gtk_label_set_line_wrap(GTK_LABEL(backup_desc), TRUE);
     GtkWidget* backup_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
@@ -4112,6 +4189,7 @@ void open_preferences_tab(const char* section_name) {
         ensure_dir_recursive(download_dir);
         save_settings();
         save_custom_search_engines();
+        save_permissions();
         time_t now = time(0);
         struct tm* tm_info = localtime(&now);
         char ts[32] = "backup";
@@ -4186,6 +4264,7 @@ void open_preferences_tab(const char* section_name) {
                 g_free(filename);
 
                 if (ok && exit_status == 0) {
+                    ensure_dir_recursive(base_dir + "/permissions");
                     load_custom_search_engines();
                     load_settings();
                     read_records(history_file, history_list);
@@ -4274,6 +4353,7 @@ void open_preferences_tab(const char* section_name) {
     GtkWidget* search_label = gtk_label_new(tr_full("默认搜索引擎", "預設搜尋引擎", "Default Search Engine"));
     gtk_widget_set_halign(search_label, GTK_ALIGN_START);
     pref_search_combo = gtk_combo_box_text_new();
+    g_signal_connect(pref_search_combo, "scroll-event", G_CALLBACK(on_combo_ignore_scroll), NULL);
     g_signal_connect(pref_search_combo, "changed", G_CALLBACK(+[](GtkComboBox*, gpointer) {
         if (!pref_syncing_ui) update_pref_action_bars_visibility();
     }), NULL);
@@ -4287,7 +4367,6 @@ void open_preferences_tab(const char* section_name) {
     gtk_label_set_line_wrap(GTK_LABEL(srch_desc), TRUE);
     gtk_box_pack_start(GTK_BOX(srch_card), srch_desc, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(srch_box), srch_card, FALSE, FALSE, 0);
-
 
     // 卡片 2: 管理与添加搜索引擎
     GtkWidget* srch_mgr_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
@@ -4407,76 +4486,45 @@ void open_preferences_tab(const char* section_name) {
     gtk_label_set_xalign(GTK_LABEL(priv_title), 0.0f);
     gtk_box_pack_start(GTK_BOX(priv_box), priv_title, FALSE, FALSE, 0);
 
-    // 卡片 A: Cookie 与网站数据
-    GtkWidget* cookie_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_style_context_add_class(gtk_widget_get_style_context(cookie_card), "fx-card");
-    GtkWidget* cookie_hdr = gtk_label_new(tr_full("Cookies 与网站数据", "Cookies 與網站資料", "Cookies and Site Data"));
-    gtk_style_context_add_class(gtk_widget_get_style_context(cookie_hdr), "fx-section-title");
-    gtk_label_set_xalign(GTK_LABEL(cookie_hdr), 0.0f);
-    gtk_box_pack_start(GTK_BOX(cookie_card), cookie_hdr, FALSE, FALSE, 0);
+    // 卡片 A: 隐私与安全策略（仅放策略下拉框与安全开关）
+    GtkWidget* priv_policy_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_style_context_add_class(gtk_widget_get_style_context(priv_policy_card), "fx-card");
+    GtkWidget* priv_policy_hdr = gtk_label_new(tr_full("隐私与安全策略", "隱私與安全原則", "Privacy & Security Policies"));
+    gtk_style_context_add_class(gtk_widget_get_style_context(priv_policy_hdr), "fx-section-title");
+    gtk_label_set_xalign(GTK_LABEL(priv_policy_hdr), 0.0f);
+    gtk_box_pack_start(GTK_BOX(priv_policy_card), priv_policy_hdr, FALSE, FALSE, 0);
 
-    GtkWidget* cookie_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    GtkWidget* cookie_lbl = gtk_label_new(tr_full("Cookies 接收策略", "Cookies 接收原則", "Cookies policy"));
+    GtkWidget* priv_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(priv_grid), 10);
+    gtk_grid_set_column_spacing(GTK_GRID(priv_grid), 16);
+
+    GtkWidget* cookie_lbl = gtk_label_new(tr_full("Cookies 策略", "Cookies 原則", "Cookies Policy"));
+    gtk_widget_set_halign(cookie_lbl, GTK_ALIGN_START);
     pref_cookie_combo = gtk_combo_box_text_new();
+    g_signal_connect(pref_cookie_combo, "scroll-event", G_CALLBACK(on_combo_ignore_scroll), NULL);
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_cookie_combo), "always", tr_full("允许所有 Cookies", "允許所有 Cookies", "Allow all Cookies"));
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_cookie_combo), "no_third_party", tr_full("仅允许第一方（阻止第三方追踪 Cookies）", "僅允許第一方（封鎖第三方追蹤 Cookies）", "Block third-party Cookies"));
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_cookie_combo), "no_third_party", tr_full("阻止第三方追踪 Cookies", "封鎖第三方追蹤 Cookies", "Block third-party Cookies"));
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_cookie_combo), "never", tr_full("阻止所有 Cookies", "封鎖所有 Cookies", "Block all Cookies"));
     gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_cookie_combo), cookie_policy.c_str());
     g_signal_connect(pref_cookie_combo, "changed", G_CALLBACK(+[](GtkComboBox*, gpointer) {
         if (!pref_syncing_ui) update_pref_action_bars_visibility();
     }), NULL);
-    gtk_box_pack_start(GTK_BOX(cookie_row), cookie_lbl, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(cookie_row), pref_cookie_combo, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(cookie_card), cookie_row, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(priv_grid), cookie_lbl, 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(priv_grid), pref_cookie_combo, 1, 0, 1, 1);
 
-    GtkWidget* data_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget* refresh_cookies_btn = gtk_button_new_with_label(tr_full("刷新 Cookies", "重新整理 Cookies", "Refresh Cookies"));
-    GtkWidget* clear_cache_btn = gtk_button_new_with_label(tr_full("清除网页缓存", "清除網頁快取", "Clear web cache"));
-    g_signal_connect(refresh_cookies_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
-        refresh_cookies_from_manager();
-        update_status_text(tr_full("已刷新 Cookies 列表", "已重新整理 Cookies 列表", "Cookies refreshed"), TRUE);
+    GtkWidget* perm_policy_lbl = gtk_label_new(tr_full("网站权限策略", "網站權限原則", "Permissions Policy"));
+    gtk_widget_set_halign(perm_policy_lbl, GTK_ALIGN_START);
+    pref_perm_policy_combo = gtk_combo_box_text_new();
+    g_signal_connect(pref_perm_policy_combo, "scroll-event", G_CALLBACK(on_combo_ignore_scroll), NULL);
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_perm_policy_combo), "ask", tr_full("每次询问（推荐）", "每次詢問（建議）", "Ask every time (Recommended)"));
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_perm_policy_combo), "deny", tr_full("默认拒绝所有未授权请求", "預設拒絕所有未授權請求", "Block all new permission requests"));
+    gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_perm_policy_combo), permission_policy.c_str());
+    g_signal_connect(pref_perm_policy_combo, "changed", G_CALLBACK(+[](GtkComboBox*, gpointer) {
+        if (!pref_syncing_ui) update_pref_action_bars_visibility();
     }), NULL);
-    g_signal_connect(clear_cache_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
-        if (data_manager) {
-            webkit_website_data_manager_clear(
-                data_manager,
-                (WebKitWebsiteDataTypes)(WEBKIT_WEBSITE_DATA_DISK_CACHE | WEBKIT_WEBSITE_DATA_MEMORY_CACHE),
-                0, NULL, NULL, NULL);
-            update_status_text(tr_full("已清除网页缓存", "已清除網頁快取", "Web cache cleared"), TRUE);
-        }
-    }), NULL);
-    gtk_box_pack_start(GTK_BOX(data_btns), refresh_cookies_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(data_btns), clear_cache_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(cookie_card), data_btns, FALSE, FALSE, 0);
-
-    GtkWidget* scroll_ck = gtk_scrolled_window_new(NULL, NULL);
-    gtk_widget_set_size_request(scroll_ck, -1, 180);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_ck), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    cookie_store = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
-    GtkWidget* tree_ck = gtk_tree_view_new_with_model(GTK_TREE_MODEL(cookie_store));
-    g_object_unref(cookie_store);
-    GtkCellRenderer* cr = gtk_cell_renderer_text_new();
-    g_object_set(cr, "ellipsize", PANGO_ELLIPSIZE_END, "ellipsize-set", TRUE, "width-chars", 22, "max-width-chars", 36, NULL);
-    GtkTreeViewColumn* cookie_domain_col = gtk_tree_view_column_new_with_attributes(tr_full("域名", "網域", "Domain"), cr, "text", 0, NULL);
-    gtk_tree_view_column_set_expand(cookie_domain_col, TRUE);
-    gtk_tree_view_append_column(GTK_TREE_VIEW(tree_ck), cookie_domain_col);
-    cr = gtk_cell_renderer_text_new();
-    g_object_set(cr, "ellipsize", PANGO_ELLIPSIZE_END, "ellipsize-set", TRUE, "width-chars", 18, "max-width-chars", 30, NULL);
-    GtkTreeViewColumn* cookie_name_col = gtk_tree_view_column_new_with_attributes(tr_full("名称", "名稱", "Name"), cr, "text", 1, NULL);
-    gtk_tree_view_column_set_expand(cookie_name_col, TRUE);
-    gtk_tree_view_append_column(GTK_TREE_VIEW(tree_ck), cookie_name_col);
-    gtk_container_add(GTK_CONTAINER(scroll_ck), tree_ck);
-    gtk_box_pack_start(GTK_BOX(cookie_card), scroll_ck, FALSE, FALSE, 0);
-    refresh_cookies_from_manager();
-    gtk_box_pack_start(GTK_BOX(priv_box), cookie_card, FALSE, FALSE, 0);
-
-    // 卡片 B: 权限与连接安全
-    GtkWidget* sec_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_style_context_add_class(gtk_widget_get_style_context(sec_card), "fx-card");
-    GtkWidget* sec_hdr = gtk_label_new(tr_full("权限与连接安全", "權限與連線安全", "Permissions & Security"));
-    gtk_style_context_add_class(gtk_widget_get_style_context(sec_hdr), "fx-section-title");
-    gtk_label_set_xalign(GTK_LABEL(sec_hdr), 0.0f);
-    gtk_box_pack_start(GTK_BOX(sec_card), sec_hdr, FALSE, FALSE, 0);
+    gtk_grid_attach(GTK_GRID(priv_grid), perm_policy_lbl, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(priv_grid), pref_perm_policy_combo, 1, 1, 1, 1);
+    gtk_box_pack_start(GTK_BOX(priv_policy_card), priv_grid, FALSE, FALSE, 0);
 
     pref_media_check = gtk_check_button_new_with_label(tr_full("阻止网站自动播放音视频（需要用户点击）", "封鎖網站自動播放影音（需要使用者點擊）", "Block autoplay of audio and video"));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_media_check), media_requires_gesture);
@@ -4490,115 +4538,102 @@ void open_preferences_tab(const char* section_name) {
         if (!pref_syncing_ui) update_pref_action_bars_visibility();
     }), NULL);
 
-    gtk_box_pack_start(GTK_BOX(sec_card), pref_media_check, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(sec_card), pref_tls_check, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(priv_box), sec_card, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(priv_policy_card), pref_media_check, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(priv_policy_card), pref_tls_check, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(priv_box), priv_policy_card, FALSE, FALSE, 0);
 
-    // 卡片 B2: 网页权限管理（与 Cookies 类似的网站权限策略与列表管理）
-    GtkWidget* perm_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_style_context_add_class(gtk_widget_get_style_context(perm_card), "fx-card");
-    GtkWidget* perm_hdr = gtk_label_new(tr_full("网页权限管理", "網頁權限管理", "Website Permissions"));
-    gtk_style_context_add_class(gtk_widget_get_style_context(perm_hdr), "fx-section-title");
-    gtk_label_set_xalign(GTK_LABEL(perm_hdr), 0.0f);
-    gtk_box_pack_start(GTK_BOX(perm_card), perm_hdr, FALSE, FALSE, 0);
+    // 卡片 B: 数据与权限管理（整齐双列排版，仅包含 4 项管理入口）
+    GtkWidget* priv_manage_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_style_context_add_class(gtk_widget_get_style_context(priv_manage_card), "fx-card");
+    GtkWidget* priv_manage_hdr = gtk_label_new(tr_full("数据与权限管理", "資料與權限管理", "Data & Permissions Management"));
+    gtk_style_context_add_class(gtk_widget_get_style_context(priv_manage_hdr), "fx-section-title");
+    gtk_label_set_xalign(GTK_LABEL(priv_manage_hdr), 0.0f);
+    gtk_box_pack_start(GTK_BOX(priv_manage_card), priv_manage_hdr, FALSE, FALSE, 0);
 
-    GtkWidget* perm_policy_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
-    GtkWidget* perm_policy_lbl = gtk_label_new(tr_full("默认权限策略", "預設權限原則", "Default permission policy"));
-    pref_perm_policy_combo = gtk_combo_box_text_new();
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_perm_policy_combo), "ask", tr_full("每次询问（推荐）", "每次詢問（建議）", "Ask every time (Recommended)"));
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_perm_policy_combo), "deny", tr_full("默认拒绝所有未授权请求", "預設拒絕所有未授權請求", "Block all new permission requests"));
-    gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_perm_policy_combo), permission_policy.c_str());
-    g_signal_connect(pref_perm_policy_combo, "changed", G_CALLBACK(+[](GtkComboBox*, gpointer) {
-        if (!pref_syncing_ui) update_pref_action_bars_visibility();
-    }), NULL);
-    gtk_box_pack_start(GTK_BOX(perm_policy_row), perm_policy_lbl, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(perm_policy_row), pref_perm_policy_combo, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(perm_card), perm_policy_row, FALSE, FALSE, 0);
+    GtkWidget* manage_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(manage_grid), 10);
+    gtk_grid_set_column_spacing(GTK_GRID(manage_grid), 16);
+    int mrow = 0;
+    auto add_manage_row = [&](const char* title_txt, const char* desc_txt, const char* btn_txt, const char* target_page) {
+        GtkWidget* info_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+        gtk_widget_set_hexpand(info_box, TRUE);
+        GtkWidget* t_lbl = gtk_label_new(title_txt);
+        gtk_label_set_xalign(GTK_LABEL(t_lbl), 0.0f);
+        GtkWidget* d_lbl = gtk_label_new(desc_txt);
+        gtk_label_set_xalign(GTK_LABEL(d_lbl), 0.0f);
+        gtk_widget_set_opacity(d_lbl, 0.72);
+        gtk_box_pack_start(GTK_BOX(info_box), t_lbl, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(info_box), d_lbl, FALSE, FALSE, 0);
 
-    GtkWidget* perm_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget* toggle_perm_btn = gtk_button_new_with_label(tr_full("切换允许/拒绝", "切換允許/拒絕", "Toggle Allow/Deny"));
-    GtkWidget* del_perm_btn = gtk_button_new_with_label(tr_full("删除选中", "刪除選中", "Remove selected"));
-    GtkWidget* clear_perm_btn = gtk_button_new_with_label(tr_full("清空全部权限", "清空全部權限", "Clear all permissions"));
-    gtk_widget_set_can_focus(toggle_perm_btn, FALSE);
-    gtk_widget_set_can_focus(del_perm_btn, FALSE);
-    gtk_widget_set_can_focus(clear_perm_btn, FALSE);
-    gtk_box_pack_start(GTK_BOX(perm_btns), toggle_perm_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(perm_btns), del_perm_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(perm_btns), clear_perm_btn, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(perm_card), perm_btns, FALSE, FALSE, 0);
+        GtkWidget* btn = gtk_button_new_with_label(btn_txt);
+        gtk_widget_set_can_focus(btn, FALSE);
+        gtk_widget_set_valign(btn, GTK_ALIGN_CENTER);
+        gtk_widget_set_size_request(btn, 140, -1);
+        g_object_set_data(G_OBJECT(btn), "wb_target_page", (gpointer)target_page);
+        g_signal_connect(btn, "clicked", G_CALLBACK(+[](GtkWidget* b, gpointer) {
+            const char* page = static_cast<const char*>(g_object_get_data(G_OBJECT(b), "wb_target_page"));
+            if (page) open_preferences_tab(page);
+        }), NULL);
 
-    GtkWidget* scroll_perm = gtk_scrolled_window_new(NULL, NULL);
-    gtk_widget_set_size_request(scroll_perm, -1, 160);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll_perm), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    perm_store = gtk_list_store_new(5, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_INT);
-    perm_tree_view = gtk_tree_view_new_with_model(GTK_TREE_MODEL(perm_store));
-    g_object_unref(perm_store);
-
-    auto add_perm_col = [&](const char* title, int col_id, int width_chars, int max_chars, bool expand) {
-        GtkCellRenderer* r = gtk_cell_renderer_text_new();
-        g_object_set(r, "ellipsize", PANGO_ELLIPSIZE_END, "ellipsize-set", TRUE,
-                     "width-chars", width_chars, "max-width-chars", max_chars, NULL);
-        GtkTreeViewColumn* c = gtk_tree_view_column_new_with_attributes(title, r, "text", col_id, NULL);
-        gtk_tree_view_column_set_expand(c, expand);
-        gtk_tree_view_column_set_resizable(c, TRUE);
-        gtk_tree_view_append_column(GTK_TREE_VIEW(perm_tree_view), c);
+        gtk_grid_attach(GTK_GRID(manage_grid), info_box, 0, mrow, 1, 1);
+        gtk_grid_attach(GTK_GRID(manage_grid), btn, 1, mrow, 1, 1);
+        mrow++;
     };
-    add_perm_col(tr_full("网站", "網站", "Site"), 0, 18, 34, true);
-    add_perm_col(tr_full("权限", "權限", "Permission"), 1, 14, 24, false);
-    add_perm_col(tr_full("状态", "狀態", "Status"), 2, 8, 12, false);
-    add_perm_col(tr_full("时间", "時間", "Time"), 3, 16, 22, false);
 
-    gtk_container_add(GTK_CONTAINER(scroll_perm), perm_tree_view);
-    gtk_box_pack_start(GTK_BOX(perm_card), scroll_perm, FALSE, FALSE, 0);
-    refresh_permission_ui();
+    add_manage_row(
+        tr_full("Cookies 与站点数据", "Cookies 與網站資料", "Cookies & Site Data"),
+        tr_full("查看或删除网站保存的登录态与 Cookie", "檢視或刪除網站儲存的登入狀態與 Cookie", "View or remove cookies stored by websites"),
+        tr_full("管理 Cookies...", "管理 Cookies...", "Manage Cookies..."),
+        "cookies");
+    add_manage_row(
+        tr_full("网站权限", "網站權限", "Site Permissions"),
+        tr_full("管理已记住的通知、剪贴板、指针锁定与 DRM 授权", "管理已記住的通知、剪貼簿、指標鎖定與 DRM 授權", "Manage saved notification, clipboard, pointer lock & DRM decisions"),
+        tr_full("管理网站权限...", "管理網站權限...", "Manage Permissions..."),
+        "permissions");
+    add_manage_row(
+        tr_full("浏览历史记录", "瀏覽歷史記錄", "Browsing History"),
+        tr_full("浏览、复制或批量清理访问过的网页记录", "瀏覽、複製或批次清理造訪過的網頁記錄", "Browse, copy, or remove visited pages"),
+        tr_full("管理历史记录...", "管理歷史記錄...", "Manage History..."),
+        "history");
+    add_manage_row(
+        tr_full("书签", "書籤", "Bookmarks"),
+        tr_full("管理已收藏的网页书签", "管理已收藏的網頁書籤", "Manage your saved bookmarks"),
+        tr_full("管理书签...", "管理書籤...", "Manage Bookmarks..."),
+        "bookmarks");
 
-    g_signal_connect(toggle_perm_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
-        if (!perm_tree_view || !GTK_IS_TREE_VIEW(perm_tree_view)) return;
-        GtkTreeSelection* sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(perm_tree_view));
-        GtkTreeModel* model = nullptr;
-        GtkTreeIter iter;
-        if (sel && gtk_tree_selection_get_selected(sel, &model, &iter)) {
-            gint idx = -1;
-            gtk_tree_model_get(model, &iter, 4, &idx, -1);
-            if (idx >= 0 && idx < (gint)permission_list.size()) {
-                permission_list[idx].decision = (permission_list[idx].decision == "allow") ? "deny" : "allow";
-                permission_list[idx].time = now_time_string();
-                save_permissions();
-                refresh_permission_ui();
-                update_status_text(tr_full("已更新网站权限", "已更新網站權限", "Site permission updated"), TRUE);
-            }
-        } else {
-            update_status_text(tr_full("请先选择一条权限记录", "請先選擇一條權限記錄", "Select a permission entry first"), TRUE);
+    gtk_box_pack_start(GTK_BOX(priv_manage_card), manage_grid, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(priv_box), priv_manage_card, FALSE, FALSE, 0);
+
+    // 卡片 B2: 网页缓存（独立大类，放置删除网页缓存按钮）
+    GtkWidget* cache_card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
+    gtk_style_context_add_class(gtk_widget_get_style_context(cache_card), "fx-card");
+    GtkWidget* cache_info_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_hexpand(cache_info_box, TRUE);
+    GtkWidget* cache_hdr = gtk_label_new(tr_full("网页缓存", "網頁快取", "Web Cache"));
+    gtk_style_context_add_class(gtk_widget_get_style_context(cache_hdr), "fx-section-title");
+    gtk_label_set_xalign(GTK_LABEL(cache_hdr), 0.0f);
+    GtkWidget* cache_desc = gtk_label_new(tr_full("立即清理已缓存的网页图片、脚本与临时资源", "立即清理已快取的網頁圖片、指令碼與暫存資源", "Clear cached web images, scripts, and temporary files"));
+    gtk_label_set_xalign(GTK_LABEL(cache_desc), 0.0f);
+    gtk_widget_set_opacity(cache_desc, 0.72);
+    gtk_box_pack_start(GTK_BOX(cache_info_box), cache_hdr, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(cache_info_box), cache_desc, FALSE, FALSE, 0);
+
+    GtkWidget* clear_cache_btn = gtk_button_new_with_label(tr_full("删除网页缓存", "刪除網頁快取", "Clear Web Cache"));
+    gtk_widget_set_can_focus(clear_cache_btn, FALSE);
+    gtk_widget_set_valign(clear_cache_btn, GTK_ALIGN_CENTER);
+    gtk_widget_set_size_request(clear_cache_btn, 140, -1);
+    g_signal_connect(clear_cache_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        if (data_manager) {
+            webkit_website_data_manager_clear(
+                data_manager,
+                (WebKitWebsiteDataTypes)(WEBKIT_WEBSITE_DATA_DISK_CACHE | WEBKIT_WEBSITE_DATA_MEMORY_CACHE),
+                0, NULL, NULL, NULL);
+            update_status_text(tr_full("已删除网页缓存", "已刪除網頁快取", "Web cache cleared"), TRUE);
         }
     }), NULL);
-
-    g_signal_connect(del_perm_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
-        if (!perm_tree_view || !GTK_IS_TREE_VIEW(perm_tree_view)) return;
-        GtkTreeSelection* sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(perm_tree_view));
-        GtkTreeModel* model = nullptr;
-        GtkTreeIter iter;
-        if (sel && gtk_tree_selection_get_selected(sel, &model, &iter)) {
-            gint idx = -1;
-            gtk_tree_model_get(model, &iter, 4, &idx, -1);
-            if (idx >= 0 && idx < (gint)permission_list.size()) {
-                permission_list.erase(permission_list.begin() + idx);
-                save_permissions();
-                refresh_permission_ui();
-                update_status_text(tr_full("已删除选中权限记录", "已刪除選中權限記錄", "Permission entry removed"), TRUE);
-            }
-        } else {
-            update_status_text(tr_full("请先选择一条权限记录", "請先選擇一條權限記錄", "Select a permission entry first"), TRUE);
-        }
-    }), NULL);
-
-    g_signal_connect(clear_perm_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
-        permission_list.clear();
-        save_permissions();
-        refresh_permission_ui();
-        update_status_text(tr_full("已清空全部网站权限", "已清空全部網站權限", "All site permissions cleared"), TRUE);
-    }), NULL);
-
-    gtk_box_pack_start(GTK_BOX(priv_box), perm_card, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(cache_card), cache_info_box, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(cache_card), clear_cache_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(priv_box), cache_card, FALSE, FALSE, 0);
 
     // 卡片 C: 自定义广告拦截（默认无规则，需用户自行写入）
     GtkWidget* ad_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
@@ -4625,7 +4660,9 @@ void open_preferences_tab(const char* section_name) {
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(ad_scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
     GtkWidget* ad_textview = gtk_text_view_new();
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(ad_textview), GTK_WRAP_WORD_CHAR);
-    g_signal_connect(ad_textview, "populate-popup", G_CALLBACK(on_textview_populate_popup), NULL);
+    g_signal_connect(ad_textview, "button-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventButton* ev, gpointer) -> gboolean {
+        return ev && ev->button == 3;
+    }), NULL);
     pref_ad_buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ad_textview));
     gtk_text_buffer_set_text(pref_ad_buf, adblock_rules_text.c_str(), -1);
     g_signal_connect(pref_ad_buf, "changed", G_CALLBACK(+[](GtkTextBuffer*, gpointer) {
@@ -4695,7 +4732,6 @@ void open_preferences_tab(const char* section_name) {
     pref_webgl_check = gtk_check_button_new_with_label(tr_full("启用 WebGL", "啟用 WebGL", "Enable WebGL"));
     pref_smooth_scroll_check = gtk_check_button_new_with_label(tr_full("启用平滑滚动", "啟用平滑捲動", "Enable smooth scrolling"));
     pref_auto_images_check = gtk_check_button_new_with_label(tr_full("自动加载网页图片", "自動載入網頁圖片", "Automatically load images"));
-    pref_dns_prefetch_check = gtk_check_button_new_with_label(tr_full("启用 DNS 预读取", "啟用 DNS 預讀", "Enable DNS prefetching"));
     pref_page_cache_check = gtk_check_button_new_with_label(tr_full("启用页面往返缓存", "啟用頁面往返快取", "Enable back-forward page cache"));
     pref_webaudio_check = gtk_check_button_new_with_label(tr_full("启用 WebAudio 音频引擎", "啟用 WebAudio 音訊引擎", "Enable WebAudio"));
     pref_inspector_check = gtk_check_button_new_with_label(tr_full("启用网页右键“检查元素”", "啟用網頁右鍵「檢查元素」", "Enable Inspect Element in context menu"));
@@ -4705,7 +4741,6 @@ void open_preferences_tab(const char* section_name) {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_webgl_check), webgl_enabled);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_smooth_scroll_check), smooth_scrolling_enabled);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_auto_images_check), auto_load_images);
-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_dns_prefetch_check), dns_prefetch_enabled);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_page_cache_check), page_cache_enabled);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_webaudio_check), webaudio_enabled);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_inspector_check), developer_extras_enabled);
@@ -4718,7 +4753,6 @@ void open_preferences_tab(const char* section_name) {
     g_signal_connect(pref_webgl_check, "toggled", on_adv_toggle, NULL);
     g_signal_connect(pref_smooth_scroll_check, "toggled", on_adv_toggle, NULL);
     g_signal_connect(pref_auto_images_check, "toggled", on_adv_toggle, NULL);
-    g_signal_connect(pref_dns_prefetch_check, "toggled", on_adv_toggle, NULL);
     g_signal_connect(pref_page_cache_check, "toggled", on_adv_toggle, NULL);
     g_signal_connect(pref_webaudio_check, "toggled", on_adv_toggle, NULL);
     g_signal_connect(pref_inspector_check, "toggled", on_adv_toggle, NULL);
@@ -4728,11 +4762,16 @@ void open_preferences_tab(const char* section_name) {
     gtk_box_pack_start(GTK_BOX(dev_card), pref_webgl_check, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(dev_card), pref_smooth_scroll_check, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(dev_card), pref_auto_images_check, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(dev_card), pref_dns_prefetch_check, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(dev_card), pref_page_cache_check, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(dev_card), pref_webaudio_check, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(dev_card), pref_inspector_check, FALSE, FALSE, 0);
+
+    pref_auto_clear_cache_check = gtk_check_button_new_with_label(tr_full("重启自动删除网页缓存", "重啟自動刪除網頁快取", "Auto-clear web cache on restart"));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_auto_clear_cache_check), auto_clear_cache_on_exit);
+    g_signal_connect(pref_auto_clear_cache_check, "toggled", on_adv_toggle, NULL);
+
     gtk_box_pack_start(GTK_BOX(dev_card), pref_sniffer_check, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(dev_card), pref_auto_clear_cache_check, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(dev_box), dev_card, FALSE, FALSE, 0);
 
     pref_dev_action_bar = create_pref_action_bar(G_CALLBACK(+[](GtkWidget*, gpointer) {
@@ -4740,12 +4779,13 @@ void open_preferences_tab(const char* section_name) {
         if (pref_webgl_check) webgl_enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_webgl_check));
         if (pref_smooth_scroll_check) smooth_scrolling_enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_smooth_scroll_check));
         if (pref_auto_images_check) auto_load_images = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_auto_images_check));
-        if (pref_dns_prefetch_check) dns_prefetch_enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_dns_prefetch_check));
         if (pref_page_cache_check) page_cache_enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_page_cache_check));
         if (pref_webaudio_check) webaudio_enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_webaudio_check));
         if (pref_inspector_check) developer_extras_enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_inspector_check));
         if (pref_sniffer_check) resource_sniffer_enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_sniffer_check));
+        if (pref_auto_clear_cache_check) auto_clear_cache_on_exit = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_auto_clear_cache_check));
         save_settings();
+        webkit_website_data_manager_set_network_proxy_settings(data_manager, WEBKIT_NETWORK_PROXY_MODE_NO_PROXY, NULL);
         apply_sniffer_user_scripts();
         apply_web_settings_to_all_tabs(false);
         update_navigation_state();
@@ -4775,7 +4815,93 @@ void open_preferences_tab(const char* section_name) {
     gtk_stack_add_named(GTK_STACK(preferences_stack), scroll_bm, "bookmarks");
     refresh_bookmark_ui();
 
-    // --- 分类 7: 关于 ---
+    // --- 子页面: Cookies 管理 ---
+    GtkWidget* scroll_ck_page = gtk_scrolled_window_new(NULL, NULL);
+    gtk_widget_set_vexpand(scroll_ck_page, TRUE);
+    cookie_store = gtk_list_store_new(5, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN, G_TYPE_INT);
+    GtkWidget* tree_ck_page = create_record_tree(
+        cookie_store,
+        tr_full("域名", "網域", "Domain"),
+        tr_full("Cookie 名称", "Cookie 名稱", "Cookie Name"),
+        tr_full("路径与值", "路徑與值", "Path & Value"),
+        nullptr);
+    g_object_unref(cookie_store);
+    gtk_container_add(GTK_CONTAINER(scroll_ck_page), tree_ck_page);
+    gtk_stack_add_named(GTK_STACK(preferences_stack), scroll_ck_page, "cookies");
+    refresh_cookies_from_manager();
+
+    // --- 子页面: 网站权限管理 ---
+    GtkWidget* perm_page_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_vexpand(perm_page_box, TRUE);
+
+    GtkWidget* perm_quick_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget* perm_allow_all_btn = gtk_button_new_with_label(tr_full("全部允许", "全部允許", "Allow all"));
+    GtkWidget* perm_deny_all_btn = gtk_button_new_with_label(tr_full("全部拒绝", "全部拒絕", "Deny all"));
+    GtkWidget* perm_clear_all_btn = gtk_button_new_with_label(tr_full("清空权限记录", "清空權限記錄", "Clear all"));
+    gtk_widget_set_can_focus(perm_allow_all_btn, FALSE);
+    gtk_widget_set_can_focus(perm_deny_all_btn, FALSE);
+    gtk_widget_set_can_focus(perm_clear_all_btn, FALSE);
+
+    g_signal_connect(perm_allow_all_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        if (permission_list.empty()) return;
+        std::string ts = now_time_string();
+        for (auto& item : permission_list) { item.decision = "allow"; item.time = ts; }
+        save_permissions();
+        refresh_permission_ui();
+        update_status_text(tr_full("已将所有权限记录设为允许", "已將所有權限記錄設為允許", "All permissions set to Allow"), TRUE);
+    }), NULL);
+
+    g_signal_connect(perm_deny_all_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        if (permission_list.empty()) return;
+        std::string ts = now_time_string();
+        for (auto& item : permission_list) { item.decision = "deny"; item.time = ts; }
+        save_permissions();
+        refresh_permission_ui();
+        update_status_text(tr_full("已将所有权限记录设为拒绝", "已將所有權限記錄設為拒絕", "All permissions set to Deny"), TRUE);
+    }), NULL);
+
+    g_signal_connect(perm_clear_all_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        permission_list.clear();
+        save_permissions();
+        refresh_permission_ui();
+        update_status_text(tr_full("已清空所有网站权限记录", "已清空所有網站權限記錄", "All site permissions cleared"), TRUE);
+    }), NULL);
+
+    gtk_box_pack_start(GTK_BOX(perm_quick_bar), perm_allow_all_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(perm_quick_bar), perm_deny_all_btn, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(perm_quick_bar), perm_clear_all_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(perm_page_box), perm_quick_bar, FALSE, FALSE, 0);
+
+    GtkWidget* scroll_perm_page = gtk_scrolled_window_new(NULL, NULL);
+    gtk_widget_set_vexpand(scroll_perm_page, TRUE);
+    perm_store = gtk_list_store_new(5, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_BOOLEAN, G_TYPE_INT);
+    GtkWidget* tree_perm_page = create_record_tree(
+        perm_store,
+        tr_full("网站与权限", "網站與權限", "Site & Permission"),
+        tr_full("状态与次数（双击切换）", "狀態與次數（雙擊切換）", "Status & Hits (Double-click to toggle)"),
+        tr_full("更新时间", "更新時間", "Updated Time"),
+        G_CALLBACK(+[](GtkTreeView* tree, GtkTreePath* tpath, GtkTreeViewColumn*, gpointer) {
+            GtkTreeModel* model = gtk_tree_view_get_model(tree);
+            GtkTreeIter iter;
+            if (model && tpath && gtk_tree_model_get_iter(model, &iter, tpath)) {
+                gint idx = -1;
+                gtk_tree_model_get(model, &iter, REC_INDEX, &idx, -1);
+                if (idx >= 0 && idx < (gint)permission_list.size()) {
+                    permission_list[idx].decision = (permission_list[idx].decision == "allow") ? "deny" : "allow";
+                    permission_list[idx].time = now_time_string();
+                    save_permissions();
+                    refresh_permission_ui();
+                    update_status_text(tr_full("已切换网站权限状态", "已切換網站權限狀態", "Site permission toggled"), TRUE);
+                }
+            }
+        }));
+    g_object_unref(perm_store);
+    gtk_container_add(GTK_CONTAINER(scroll_perm_page), tree_perm_page);
+    gtk_box_pack_start(GTK_BOX(perm_page_box), scroll_perm_page, TRUE, TRUE, 0);
+    gtk_stack_add_named(GTK_STACK(preferences_stack), perm_page_box, "permissions");
+    refresh_permission_ui();
+
+    // --- 分类 6: 关于 ---
     GtkWidget* about_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     GtkWidget* about_title = gtk_label_new(tr_full("关于 WebBrowser", "關於 WebBrowser", "About WebBrowser"));
     gtk_style_context_add_class(gtk_widget_get_style_context(about_title), "fx-page-title");
@@ -4801,7 +4927,6 @@ void open_preferences_tab(const char* section_name) {
     GtkWidget* about_lbl = gtk_label_new(NULL);
     gtk_label_set_xalign(GTK_LABEL(about_lbl), 0.0f);
     gtk_label_set_line_wrap(GTK_LABEL(about_lbl), TRUE);
-    gtk_label_set_selectable(GTK_LABEL(about_lbl), TRUE);
     const char* markup =
         "<b>WebBrowser</b>\n\n"
         "由 Sakuragi Group 开发的轻量级 Web 浏览器，面向 Termux:X11 环境。\n"
@@ -4859,39 +4984,32 @@ void open_preferences_tab(const char* section_name) {
     GtkWidget* kernel_lbl = gtk_label_new(kbuf);
     gtk_label_set_xalign(GTK_LABEL(kernel_lbl), 0.0f);
     gtk_label_set_line_wrap(GTK_LABEL(kernel_lbl), TRUE);
-    gtk_label_set_selectable(GTK_LABEL(kernel_lbl), TRUE);
     gtk_box_pack_start(GTK_BOX(kernel_row), kernel_lbl, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(kernel_card), kernel_row, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(about_box), kernel_card, FALSE, FALSE, 0);
+
     gtk_stack_add_named(GTK_STACK(preferences_stack), about_box, "about");
 
     g_signal_connect(preferences_sidebar, "row-selected", G_CALLBACK(+[](GtkListBox*, GtkListBoxRow* row, gpointer) {
-        if (!row || !preferences_stack) return;
-        reset_all_pref_drafts();
+        if (!row || !preferences_stack || pref_navigating_history) return;
         int idx = gtk_list_box_row_get_index(row);
-        if (!pref_navigating_history && pref_current_row >= 0 && pref_current_row != idx) {
-            pref_back_stack.push_back(pref_current_row);
-            pref_forward_stack.clear();
-        }
-        pref_current_row = idx;
-        const char* name = nullptr;
-        if (idx == 0) name = "general";
-        else if (idx == 1) name = "search";
+        const char* name = "general";
+        if (idx == 1) name = "search";
         else if (idx == 2) name = "privacy";
         else if (idx == 3) name = "developer";
-        else if (idx == 4) name = "history";
-        else if (idx == 5) name = "bookmarks";
-        else if (idx == 6) name = "about";
-        if (idx == 2) refresh_cookies_from_manager();
-        if (name) {
-            gtk_stack_set_visible_child_name(GTK_STACK(preferences_stack), name);
-            if (pref_right_scroll && GTK_IS_SCROLLED_WINDOW(pref_right_scroll)) {
-                GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(pref_right_scroll));
-                if (vadj) gtk_adjustment_set_value(vadj, 0.0);
-            }
+        else if (idx == 4) name = "about";
+        reset_all_pref_drafts();
+        if (!pref_current_page.empty() && pref_current_page != name) {
+            pref_back_stack.push_back(pref_current_page);
+            pref_forward_stack.clear();
         }
-        const bool is_data = (idx == 4 || idx == 5);
-        if (pref_data_toolbar) gtk_widget_set_visible(pref_data_toolbar, is_data);
+        pref_current_page = name;
+        gtk_stack_set_visible_child_name(GTK_STACK(preferences_stack), name);
+        if (pref_right_scroll && GTK_IS_SCROLLED_WINDOW(pref_right_scroll)) {
+            GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(pref_right_scroll));
+            if (vadj) gtk_adjustment_set_value(vadj, 0.0);
+        }
+        if (pref_data_toolbar) gtk_widget_set_visible(pref_data_toolbar, FALSE);
         set_record_multi_mode(false);
         if (url_entry && GTK_IS_ENTRY(url_entry) && get_current_page_widget() == preferences_page) {
             gtk_entry_set_text(GTK_ENTRY(url_entry), get_current_preferences_url());
@@ -4934,21 +5052,22 @@ void open_preferences_tab(const char* section_name) {
         pref_webgl_check = nullptr;
         pref_smooth_scroll_check = nullptr;
         pref_auto_images_check = nullptr;
-        pref_dns_prefetch_check = nullptr;
         pref_page_cache_check = nullptr;
         pref_webaudio_check = nullptr;
         pref_inspector_check = nullptr;
         pref_sniffer_check = nullptr;
+        pref_auto_clear_cache_check = nullptr;
         pref_dev_action_bar = nullptr;
         adblock_status_lbl = nullptr;
         history_store = bookmark_store = cookie_store = perm_store = nullptr;
+        clear_cached_cookies();
         pref_perm_policy_combo = nullptr;
-        perm_tree_view = nullptr;
+        pref_back_to_privacy_btn = nullptr;
         record_selection_columns.clear();
         record_multi_button = record_select_all_button = record_invert_button = record_delete_button = record_copy_button = nullptr;
         pref_back_stack.clear();
         pref_forward_stack.clear();
-        pref_current_row = -1;
+        pref_current_page = "general";
     }), NULL);
 
     gtk_widget_show_all(preferences_page);
@@ -4956,9 +5075,11 @@ void open_preferences_tab(const char* section_name) {
     int page = gtk_notebook_append_page(GTK_NOTEBOOK(notebook), preferences_page, NULL);
     gtk_notebook_set_current_page(GTK_NOTEBOOK(notebook), page);
 
-    int initial_row_idx = section_to_index(section_name);
-    GtkListBoxRow* initial_row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(preferences_sidebar), initial_row_idx);
-    if (initial_row) gtk_list_box_select_row(GTK_LIST_BOX(preferences_sidebar), initial_row);
+    pref_navigating_history = true;
+    switch_pref_subpage(normalize_section(section_name));
+    pref_navigating_history = false;
+    pref_back_stack.clear();
+    pref_forward_stack.clear();
 
     sync_tab_bar();
     update_navigation_state();
@@ -4987,6 +5108,14 @@ void on_main_window_destroy(GtkWidget*, gpointer) {
         }
     }
     active_cli_downloads.clear();
+    for (auto& p : pending_perm_queue) {
+        if (p.request) {
+            webkit_permission_request_deny(p.request);
+            g_object_unref(p.request);
+        }
+    }
+    pending_perm_queue.clear();
+    clear_cached_cookies();
     gtk_main_quit();
 }
 
@@ -5003,6 +5132,9 @@ void build_ui(GtkWidget* window) {
 
     load_custom_search_engines();
     load_settings();
+    if (auto_clear_cache_on_exit) {
+        clear_dir_contents(base_dir + "/cache");
+    }
     ensure_dir_recursive(download_dir);
     apply_app_theme();
     read_records(history_file, history_list);
@@ -5051,9 +5183,7 @@ void build_ui(GtkWidget* window) {
                 while (p < obj.size()) {
                     char c = obj[p++];
                     if (c == '\\' && p < obj.size()) {
-                        char nx = obj[p++];
-                        if (nx == '"' || nx == '\\' || nx == '/') res.push_back(nx);
-                        else res.push_back(nx);
+                        res.push_back(obj[p++]);
                     } else if (c == '"') {
                         break;
                     } else {
@@ -5142,7 +5272,7 @@ void build_ui(GtkWidget* window) {
     main_window = window;
 
     // 1. Firefox 风格顶部标签栏
-    GtkWidget* tab_strip_scroll = gtk_scrolled_window_new(NULL, NULL);
+    tab_strip_scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(tab_strip_scroll), GTK_POLICY_AUTOMATIC, GTK_POLICY_NEVER);
     gtk_style_context_add_class(gtk_widget_get_style_context(tab_strip_scroll), "tab-strip");
     tab_bar_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
@@ -5150,8 +5280,8 @@ void build_ui(GtkWidget* window) {
     gtk_box_pack_start(GTK_BOX(vbox), tab_strip_scroll, FALSE, FALSE, 0);
 
     // 2. Firefox 风格导航栏：后退 前进 刷新 | 地址栏 | 收藏 | 书签 | 历史 | 设置
-    GtkWidget* toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    gtk_style_context_add_class(gtk_widget_get_style_context(toolbar), "nav-toolbar");
+    nav_toolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(nav_toolbar), "nav-toolbar");
 
     btn_back = gtk_button_new();
     gtk_container_add(GTK_CONTAINER(btn_back), create_vector_icon(ICON_BACK, 18));
@@ -5204,9 +5334,9 @@ void build_ui(GtkWidget* window) {
     g_signal_connect(url_entry, "focus-out-event", G_CALLBACK(on_url_entry_focus_out), NULL);
     g_signal_connect(url_entry, "populate-popup", G_CALLBACK(on_url_entry_populate_popup), NULL);
 
-    gtk_box_pack_start(GTK_BOX(toolbar), btn_back, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(toolbar), btn_forward, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(toolbar), btn_refresh, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_toolbar), btn_back, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_toolbar), btn_forward, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_toolbar), btn_refresh, FALSE, FALSE, 0);
     btn_sniffer_menu = gtk_menu_button_new();
     gtk_container_add(GTK_CONTAINER(btn_sniffer_menu), create_vector_icon(ICON_DOWNLOAD, 18));
     gtk_button_set_relief(GTK_BUTTON(btn_sniffer_menu), GTK_RELIEF_NONE);
@@ -5216,13 +5346,13 @@ void build_ui(GtkWidget* window) {
     gtk_widget_set_no_show_all(btn_sniffer_menu, TRUE);
     gtk_widget_set_visible(btn_sniffer_menu, resource_sniffer_enabled);
 
-    gtk_box_pack_start(GTK_BOX(toolbar), url_entry, TRUE, TRUE, 4);
-    gtk_box_pack_start(GTK_BOX(toolbar), btn_sniffer_menu, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(toolbar), btn_bookmark, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(toolbar), btn_bookmarks_menu, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(toolbar), btn_history_menu, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(toolbar), btn_settings, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(vbox), toolbar, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_toolbar), url_entry, TRUE, TRUE, 4);
+    gtk_box_pack_start(GTK_BOX(nav_toolbar), btn_sniffer_menu, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_toolbar), btn_bookmark, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_toolbar), btn_bookmarks_menu, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_toolbar), btn_history_menu, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav_toolbar), btn_settings, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vbox), nav_toolbar, FALSE, FALSE, 0);
 
     // 书签弹出面板
     bm_popover = gtk_popover_new(btn_bookmarks_menu);
@@ -5362,6 +5492,50 @@ void build_ui(GtkWidget* window) {
     gtk_widget_set_margin_bottom(status_overlay, 10);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), status_overlay);
     gtk_widget_hide(status_overlay);
+
+    // 网页权限请求悬浮卡片（内嵌控件悬浮窗，替代独立弹窗）
+    perm_overlay_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_style_context_add_class(gtk_widget_get_style_context(perm_overlay_card), "fx-card");
+    gtk_widget_set_halign(perm_overlay_card, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(perm_overlay_card, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(perm_overlay_card, 12);
+    gtk_widget_set_size_request(perm_overlay_card, 380, -1);
+
+    perm_overlay_title = gtk_label_new(tr_full("网站权限请求", "網站權限請求", "Website Permission Request"));
+    gtk_style_context_add_class(gtk_widget_get_style_context(perm_overlay_title), "fx-section-title");
+    gtk_label_set_xalign(GTK_LABEL(perm_overlay_title), 0.0f);
+
+    perm_overlay_msg = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(perm_overlay_msg), 0.0f);
+    gtk_label_set_line_wrap(GTK_LABEL(perm_overlay_msg), TRUE);
+
+    perm_overlay_remember = gtk_check_button_new_with_label(tr_full("记住此网站的决定", "記住此網站的決定", "Remember this decision for this site"));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(perm_overlay_remember), TRUE);
+
+    GtkWidget* perm_ov_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(perm_ov_btns, GTK_ALIGN_END);
+    GtkWidget* perm_deny_btn = gtk_button_new_with_label(tr_full("拒绝", "拒絕", "Deny"));
+    GtkWidget* perm_allow_btn = gtk_button_new_with_label(tr_full("允许", "允許", "Allow"));
+    gtk_widget_set_can_focus(perm_deny_btn, FALSE);
+    gtk_widget_set_can_focus(perm_allow_btn, FALSE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(perm_allow_btn), "suggested-action");
+    g_signal_connect(perm_deny_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        resolve_current_permission_overlay(false);
+    }), NULL);
+    g_signal_connect(perm_allow_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        resolve_current_permission_overlay(true);
+    }), NULL);
+    gtk_box_pack_start(GTK_BOX(perm_ov_btns), perm_deny_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(perm_ov_btns), perm_allow_btn, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(perm_overlay_card), perm_overlay_title, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(perm_overlay_card), perm_overlay_msg, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(perm_overlay_card), perm_overlay_remember, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(perm_overlay_card), perm_ov_btns, FALSE, FALSE, 0);
+    gtk_widget_show_all(perm_overlay_card);
+    gtk_widget_set_no_show_all(perm_overlay_card, TRUE);
+    gtk_widget_hide(perm_overlay_card);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), perm_overlay_card);
 
     gtk_container_add(GTK_CONTAINER(window), vbox);
 
