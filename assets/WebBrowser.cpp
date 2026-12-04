@@ -467,7 +467,7 @@ struct CustomSearchEngine {
 };
 static std::vector<CustomSearchEngine> custom_search_engines;
 static std::string search_engines_file = base_dir + "/search_engines.txt";
-static std::string search_engine = "null"; // "null" or custom id
+static std::string search_engine = "bing"; // "bing" or custom id
 static std::string cookie_policy = "always"; // "always", "no_third_party", "never"
 static bool ignore_tls_errors = true;
 static bool adblock_enabled = false;
@@ -748,28 +748,26 @@ std::string trim_whitespace(const std::string& str) {
 }
 
 std::string get_home_url() {
-    if (search_engine != "null") {
-        if (const auto* ce = find_custom_search_engine(search_engine)) {
-            if (!ce->home_url.empty()) return ce->home_url;
-            if (!ce->search_url.empty()) {
-                size_t scheme = ce->search_url.find("://");
-                if (scheme != std::string::npos) {
-                    size_t slash = ce->search_url.find('/', scheme + 3);
-                    return (slash != std::string::npos) ? ce->search_url.substr(0, slash + 1) : ce->search_url;
-                }
+    if (search_engine == "bing") return "https://www.bing.com";
+    if (const auto* ce = find_custom_search_engine(search_engine)) {
+        if (!ce->home_url.empty()) return ce->home_url;
+        if (!ce->search_url.empty()) {
+            size_t scheme = ce->search_url.find("://");
+            if (scheme != std::string::npos) {
+                size_t slash = ce->search_url.find('/', scheme + 3);
+                return (slash != std::string::npos) ? ce->search_url.substr(0, slash + 1) : ce->search_url;
             }
         }
     }
-    return "about:blank";
+    return "https://www.bing.com";
 }
 
 std::string get_search_url_prefix() {
-    if (search_engine != "null") {
-        if (const auto* ce = find_custom_search_engine(search_engine)) {
-            if (!ce->search_url.empty()) return ce->search_url;
-        }
+    if (search_engine == "bing") return "https://www.bing.com/search?q=";
+    if (const auto* ce = find_custom_search_engine(search_engine)) {
+        if (!ce->search_url.empty()) return ce->search_url;
     }
-    return "";
+    return "https://www.bing.com/search?q=";
 }
 
 bool has_explicit_url_scheme(const std::string& s) {
@@ -788,11 +786,6 @@ bool has_explicit_url_scheme(const std::string& s) {
 
 std::string get_search_url(const std::string& query) {
     std::string prefix = get_search_url_prefix();
-    if (prefix.empty()) {
-        std::string s = trim_whitespace(query);
-        if (s.empty()) return "about:blank";
-        return has_explicit_url_scheme(s) ? s : "about:blank";
-    }
     std::string encoded = url_encode(query);
     size_t ph = prefix.find("%s");
     if (ph != std::string::npos) {
@@ -805,9 +798,6 @@ std::string get_search_url(const std::string& query) {
 std::string resolve_input(const char* input) {
     std::string s = trim_whitespace(input ? input : "");
     if (s.empty()) return get_home_url();
-    if (get_search_url_prefix().empty()) {
-        return has_explicit_url_scheme(s) ? s : "about:blank";
-    }
     if (s.find(" ") == std::string::npos) {
         if (has_explicit_url_scheme(s)) return s;
         if (s.find(".") != std::string::npos) return "https://" + s;
@@ -1210,7 +1200,7 @@ void load_settings() {
         std::string value = trim_whitespace(line.substr(eq + 1));
         if (key == "theme" && (value == "light" || value == "dark")) ui_theme = value;
         else if (key == "language" && (value == "zh" || value == "en" || value == "zh-TW")) ui_language = value;
-        else if (key == "search_engine" && !value.empty()) search_engine = value;
+        else if (key == "search_engine" && (value == "bing" || find_custom_search_engine(value) != nullptr)) search_engine = value;
         else if (key == "cookie_policy" && (value == "always" || value == "no_third_party" || value == "never")) cookie_policy = value;
         else if (key == "permission_policy" && (value == "ask" || value == "deny")) permission_policy = value;
         else if (key == "ignore_tls_errors") ignore_tls_errors = (value == "1");
@@ -2587,17 +2577,10 @@ static void on_unified_menu_item_activate(GtkMenuItem*, gpointer user_data) {
                 break;
             case ContextActionType::SearchSelected: {
                 std::string prefix = get_search_url_prefix();
-                std::string script;
-                if (!prefix.empty()) {
-                    script =
-                        "(()=>{const s=String(window.getSelection()).trim();"
-                        "if(s){const p='" + json_escape_str(prefix) + "';"
-                        "location.href=p.includes('%s')?p.replace('%s',encodeURIComponent(s)):(p+encodeURIComponent(s));}})();";
-                } else {
-                    script =
-                        "(()=>{const s=String(window.getSelection()).trim();"
-                        "if(s)location.href=/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:\\/\\/|(?:about|data|javascript|blob|view-source|mailto|file):)/i.test(s)?s:'about:blank';})();";
-                }
+                std::string script =
+                    "(()=>{const s=String(window.getSelection()).trim();"
+                    "if(s){const p='" + json_escape_str(prefix) + "';"
+                    "location.href=p.includes('%s')?p.replace('%s',encodeURIComponent(s)):(p+encodeURIComponent(s));}})();";
                 webkit_web_view_evaluate_javascript(webview, script.c_str(), -1,
                     nullptr, nullptr, nullptr,
                     context_menu_run_js_finished, nullptr);
@@ -3144,12 +3127,8 @@ static void run_selection_toolbar_script(WebKitWebView* view) {
       button(labels.search, () => {
         const text=String(window.getSelection()).trim();
         if (!text) return;
-        const p=window.__wbSearchUrl||'';
-        if (p) {
-          location.href=p.includes('%s')?p.replace('%s',encodeURIComponent(text)):(p+encodeURIComponent(text));
-        } else {
-          location.href=/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?:about|data|javascript|blob|view-source|mailto|file):)/i.test(text)?text:'about:blank';
-        }
+        const p=window.__wbSearchUrl||'https://www.bing.com/search?q=';
+        location.href=p.includes('%s')?p.replace('%s',encodeURIComponent(text)):(p+encodeURIComponent(text));
       });
       button(labels.all, () => { document.execCommand('selectAll'); });
       (document.body || document.documentElement).appendChild(bar);
@@ -3744,7 +3723,7 @@ void reset_all_pref_drafts() {
     if (pref_download_dir_entry) gtk_entry_set_text(GTK_ENTRY(pref_download_dir_entry), download_dir.c_str());
     if (pref_search_combo) {
         if (!gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), search_engine.c_str())) {
-            gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), "null");
+            gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), "bing");
         }
     }
     if (pref_cookie_combo) gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_cookie_combo), cookie_policy.c_str());
@@ -3887,14 +3866,14 @@ void rebuild_search_engines_ui() {
     if (pref_search_combo && GTK_IS_COMBO_BOX_TEXT(pref_search_combo)) {
         pref_syncing_ui = true;
         gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(pref_search_combo));
-        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_search_combo), "null",
-            tr_full("null", "null", "null"));
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_search_combo), "bing",
+            tr_full("必应 (Bing)", "必應 (Bing)", "Bing"));
         for (const auto& ce : custom_search_engines) {
             gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_search_combo), ce.id.c_str(), ce.name.c_str());
         }
         if (!gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), search_engine.c_str())) {
-            search_engine = "null";
-            gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), "null");
+            search_engine = "bing";
+            gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), "bing");
         }
         pref_syncing_ui = false;
         update_pref_action_bars_visibility();
@@ -3943,7 +3922,7 @@ void rebuild_search_engines_ui() {
                 }
                 save_custom_search_engines();
                 if (search_engine == *target_id) {
-                    search_engine = "null";
+                    search_engine = "bing";
                     save_settings();
                     update_search_engine_in_all_tabs();
                 }
@@ -3961,10 +3940,9 @@ void rebuild_search_engines_ui() {
         gtk_box_pack_start(GTK_BOX(pref_search_list_box), row, FALSE, FALSE, 0);
     };
 
-    add_engine_row("null", "null",
-        tr_full("无搜索引擎",
-                "無搜尋引擎",
-                "No search engine"),
+    add_engine_row("bing",
+        tr_full("必应 (Bing)", "必應 (Bing)", "Bing"),
+        "https://www.bing.com/search?q=",
         false);
     for (const auto& ce : custom_search_engines) {
         add_engine_row(ce.id, ce.name, ce.search_url, true);
@@ -4434,19 +4412,19 @@ void open_preferences_tab(const char* section_name) {
     gtk_widget_set_halign(cname_lbl, GTK_ALIGN_START);
     pref_custom_search_name_entry = gtk_entry_new();
     gtk_widget_set_hexpand(pref_custom_search_name_entry, TRUE);
-    gtk_entry_set_placeholder_text(GTK_ENTRY(pref_custom_search_name_entry), "Google");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(pref_custom_search_name_entry), "*");
 
     GtkWidget* curl_lbl = gtk_label_new(tr_full("引擎 URL", "引擎 URL", "Engine URL"));
     gtk_widget_set_halign(curl_lbl, GTK_ALIGN_START);
     pref_custom_search_url_entry = gtk_entry_new();
     gtk_widget_set_hexpand(pref_custom_search_url_entry, TRUE);
-    gtk_entry_set_placeholder_text(GTK_ENTRY(pref_custom_search_url_entry), "https://www.google.com/search?q=");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(pref_custom_search_url_entry), "https://www.*.com/search?q=");
 
     GtkWidget* chome_lbl = gtk_label_new(tr_full("引擎首页", "引擎首頁", "Engine Homepage"));
     gtk_widget_set_halign(chome_lbl, GTK_ALIGN_START);
     pref_custom_search_home_entry = gtk_entry_new();
     gtk_widget_set_hexpand(pref_custom_search_home_entry, TRUE);
-    gtk_entry_set_placeholder_text(GTK_ENTRY(pref_custom_search_home_entry), "https://www.google.com/");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(pref_custom_search_home_entry), "https://www.*.com/");
     g_signal_connect(pref_custom_search_name_entry, "populate-popup", G_CALLBACK(on_url_entry_populate_popup), NULL);
     g_signal_connect(pref_custom_search_url_entry, "populate-popup", G_CALLBACK(on_url_entry_populate_popup), NULL);
     g_signal_connect(pref_custom_search_home_entry, "populate-popup", G_CALLBACK(on_url_entry_populate_popup), NULL);
