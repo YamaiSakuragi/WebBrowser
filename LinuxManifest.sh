@@ -1,7 +1,7 @@
 clear
 cat << "INFO"
 ========================================================
-程序版本:v26.6beta
+程序版本:v30.6
 菜单版本:v2.2
 ========================================================
 [1]安装依赖   [2]配置程序   [3]删除整体   [*]退出菜单
@@ -17,7 +17,6 @@ exit 0
 EH(){
 clang++ $(dirname "$0")/assets/WebBrowser.cpp -o $(dirname "$0")/assets/WebBrowser $(pkg-config --cflags --libs gtk+-3.0 webkit2gtk-4.1) -std=c++17 -Wno-deprecated-declarations
 mkdir -p $PREFIX/share/WebBrowser
-mkdir -p $HOME/.config/WebBrowser/data/icons/
 mkdir -p $PREFIX/share/icons/hicolor/64x64/apps/
 mkdir -p $PREFIX/share/applications/
 mkdir -p $HOME/Desktop/
