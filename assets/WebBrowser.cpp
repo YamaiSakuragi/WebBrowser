@@ -315,6 +315,9 @@ static void context_menu_run_js_finished(GObject* object, GAsyncResult* result, 
 void open_preferences_tab(const char* section_name);
 void sync_tab_bar(int explicit_current = -1);
 void update_navigation_state(GtkWidget* explicit_page = nullptr);
+void add_home_tab();
+void refresh_home_page_ui(GtkWidget* home_page);
+void refresh_all_home_tabs();
 
 static GtkWidget* notebook = nullptr;
 static GtkWidget* tab_bar_box = nullptr;
@@ -391,16 +394,46 @@ static std::string pref_current_page = "general";
 static bool pref_navigating_history = false;
 static GtkWidget* pref_data_toolbar = nullptr;
 static bool pref_syncing_ui = false;
+static bool pref_any_dirty = false;
+static bool pref_history_loaded = false;
+static bool pref_bookmarks_loaded = false;
+static bool pref_cookies_loaded = false;
+static bool pref_perms_loaded = false;
 static GtkWidget* pref_theme_combo = nullptr;
 static GtkWidget* pref_lang_combo = nullptr;
 static GtkWidget* pref_zoom_scale = nullptr;
 static GtkWidget* pref_download_dir_entry = nullptr;
 static GtkWidget* pref_gen_action_bar = nullptr;
+static GtkWidget* pref_home_bg_combo = nullptr;
+static GtkWidget* pref_home_wp_title_lbl = nullptr;
+static GtkWidget* pref_home_wp_row = nullptr;
+static GtkWidget* pref_home_wp_label = nullptr;
+static GtkWidget* pref_home_wp_btn = nullptr;
+static GtkWidget* pref_home_wp_del_btn = nullptr;
+static GtkWidget* pref_home_preview_da = nullptr;
+static GdkPixbuf* pref_home_preview_pixbuf = nullptr;
+static GtkWidget* pref_home_opacity_scale = nullptr;
+static GtkWidget* pref_home_bookmarks_check = nullptr;
+static GtkWidget* pref_home_action_bar = nullptr;
+static std::string pref_pending_wallpaper_file = "";
+static std::string pref_home_preview_loaded_file = "";
+static GdkPixbuf* cached_app_icon_14 = nullptr;
+static GdkPixbuf* cached_app_icon_52 = nullptr;
+static GdkPixbuf* cached_app_icon_64 = nullptr;
+
+static GdkPixbuf* get_cached_app_icon(int size_px) {
+    GdkPixbuf** slot = (size_px == 14) ? &cached_app_icon_14
+                     : ((size_px == 52) ? &cached_app_icon_52
+                     : ((size_px == 64) ? &cached_app_icon_64 : nullptr));
+    if (slot && *slot) return *slot;
+    GdkPixbuf* pb = gdk_pixbuf_new_from_file_at_scale(app_icon_path.c_str(), size_px, size_px, TRUE, NULL);
+    if (slot && pb) *slot = pb;
+    return pb;
+}
 static GtkWidget* pref_search_combo = nullptr;
 static GtkWidget* pref_search_list_box = nullptr;
 static GtkWidget* pref_custom_search_name_entry = nullptr;
 static GtkWidget* pref_custom_search_url_entry = nullptr;
-static GtkWidget* pref_custom_search_home_entry = nullptr;
 static GtkWidget* pref_add_se_btn = nullptr;
 static GtkWidget* pref_srch_action_bar = nullptr;
 static GtkWidget* pref_cookie_combo = nullptr;
@@ -459,15 +492,18 @@ static std::vector<GtkTreeViewColumn*> record_selection_columns;
 static std::string settings_file = base_dir + "/settings.conf";
 static std::string ui_theme = "light"; // "light", "dark"
 static std::string ui_language = "zh"; // "zh", "en", "zh-TW"
+static std::string home_bg_mode = "default"; // "default", "red", "orange", "yellow", "green", "cyan", "blue", "purple", "black", "white", "custom"
+static std::string home_wallpaper_file = ""; // relative filename inside base_dir/home/
+static double home_search_opacity = 90.0; // 10.0 - 100.0
+static bool home_show_bookmarks = true;
 struct CustomSearchEngine {
     std::string id;
     std::string name;
     std::string search_url;
-    std::string home_url;
 };
 static std::vector<CustomSearchEngine> custom_search_engines;
 static std::string search_engines_file = base_dir + "/search_engines.txt";
-static std::string search_engine = "bing"; // "bing" or custom id
+static std::string search_engine = ""; // empty or custom id (no built-in default)
 static std::string cookie_policy = "always"; // "always", "no_third_party", "never"
 static bool ignore_tls_errors = true;
 static bool adblock_enabled = false;
@@ -495,7 +531,6 @@ static bool media_requires_gesture = true;
 static bool resource_sniffer_enabled = true;
 static bool auto_clear_cache_on_exit = false;
 static double page_zoom_percent = 50.0;
-static bool zoom_setting_version_seen = false;
 
 // 语言翻译辅助函数支持 zh, zh-TW, en
 const char* tr_full(const char* zh, const char* zh_tw, const char* en) {
@@ -600,7 +635,16 @@ gboolean hide_status_callback(gpointer user_data) {
 
 void update_status_text(const char* text, gboolean auto_hide) {
     if (!status_overlay || !GTK_IS_LABEL(status_overlay)) return;
-    gtk_label_set_text(GTK_LABEL(status_overlay), text ? text : "");
+    if (!text || !*text) {
+        gtk_label_set_text(GTK_LABEL(status_overlay), "");
+        gtk_widget_hide(status_overlay);
+        if (status_hide_timer > 0) {
+            g_source_remove(status_hide_timer);
+            status_hide_timer = 0;
+        }
+        return;
+    }
+    gtk_label_set_text(GTK_LABEL(status_overlay), text);
     gtk_widget_show(status_overlay);
     if (status_hide_timer > 0) {
         g_source_remove(status_hide_timer);
@@ -711,13 +755,10 @@ void load_custom_search_engines() {
         if (p1 == std::string::npos) continue;
         size_t p2 = line.find('|', p1 + 1);
         if (p2 == std::string::npos) continue;
-        size_t p3 = line.find('|', p2 + 1);
-        if (p3 == std::string::npos) continue;
         CustomSearchEngine ce{
             line.substr(0, p1),
             line.substr(p1 + 1, p2 - p1 - 1),
-            line.substr(p2 + 1, p3 - p2 - 1),
-            line.substr(p3 + 1)
+            line.substr(p2 + 1)
         };
         if (!ce.id.empty() && !ce.name.empty() && !ce.search_url.empty()) {
             custom_search_engines.push_back(ce);
@@ -730,11 +771,10 @@ void save_custom_search_engines() {
     FILE* f = fopen(search_engines_file.c_str(), "w");
     if (!f) return;
     for (const auto& ce : custom_search_engines) {
-        fprintf(f, "%s|%s|%s|%s\n",
+        fprintf(f, "%s|%s|%s\n",
             sanitize_field(ce.id).c_str(),
             sanitize_field(ce.name).c_str(),
-            sanitize_field(ce.search_url).c_str(),
-            sanitize_field(ce.home_url).c_str());
+            sanitize_field(ce.search_url).c_str());
     }
     fclose(f);
 }
@@ -747,27 +787,15 @@ std::string trim_whitespace(const std::string& str) {
     return str.substr(start, end - start);
 }
 
-std::string get_home_url() {
-    if (search_engine == "bing") return "https://www.bing.com";
-    if (const auto* ce = find_custom_search_engine(search_engine)) {
-        if (!ce->home_url.empty()) return ce->home_url;
-        if (!ce->search_url.empty()) {
-            size_t scheme = ce->search_url.find("://");
-            if (scheme != std::string::npos) {
-                size_t slash = ce->search_url.find('/', scheme + 3);
-                return (slash != std::string::npos) ? ce->search_url.substr(0, slash + 1) : ce->search_url;
-            }
-        }
-    }
-    return "https://www.bing.com";
+bool has_search_engine() {
+    return !search_engine.empty() && find_custom_search_engine(search_engine) != nullptr;
 }
 
 std::string get_search_url_prefix() {
-    if (search_engine == "bing") return "https://www.bing.com/search?q=";
     if (const auto* ce = find_custom_search_engine(search_engine)) {
         if (!ce->search_url.empty()) return ce->search_url;
     }
-    return "https://www.bing.com/search?q=";
+    return "";
 }
 
 bool has_explicit_url_scheme(const std::string& s) {
@@ -786,6 +814,7 @@ bool has_explicit_url_scheme(const std::string& s) {
 
 std::string get_search_url(const std::string& query) {
     std::string prefix = get_search_url_prefix();
+    if (prefix.empty()) return "";
     std::string encoded = url_encode(query);
     size_t ph = prefix.find("%s");
     if (ph != std::string::npos) {
@@ -797,7 +826,7 @@ std::string get_search_url(const std::string& query) {
 
 std::string resolve_input(const char* input) {
     std::string s = trim_whitespace(input ? input : "");
-    if (s.empty()) return get_home_url();
+    if (s.empty()) return "";
     if (s.find(" ") == std::string::npos) {
         if (has_explicit_url_scheme(s)) return s;
         if (s.find(".") != std::string::npos) return "https://" + s;
@@ -835,6 +864,24 @@ void write_records(const std::string& file, const std::vector<RecordItem>& list)
 }
 
 void refresh_history_ui();
+void add_tab(const char* url);
+static void replace_home_tab_with_web(GtkWidget* home_page, const char* url);
+
+static void navigate_in_current_or_new_tab(const char* url) {
+    if (!url || !*url) return;
+    GtkWidget* cur_page = get_current_page_widget();
+    if (cur_page && strcmp(get_page_type(cur_page), "home") == 0) {
+        replace_home_tab_with_web(cur_page, url);
+        return;
+    }
+    GtkWidget* cur_wv = get_webview_from_page(cur_page);
+    if (cur_wv) {
+        webkit_web_view_load_uri(WEBKIT_WEB_VIEW(cur_wv), url);
+    } else {
+        add_tab(url);
+    }
+}
+
 
 void save_history(const char* url, const char* title) {
     if (!url || strstr(url, "about:blank") || strstr(url, "data:text/html")) return;
@@ -979,7 +1026,7 @@ void apply_adblock_rules() {
         webkit_user_content_manager_remove_all_filters(user_content_manager);
         if (adblock_status_lbl && GTK_IS_LABEL(adblock_status_lbl)) {
             gtk_label_set_text(GTK_LABEL(adblock_status_lbl),
-                tr_full("当前无规则（请在上方输入域名或关键词）", "目前無規則（請在上方輸入網域或關鍵字）", "No rules yet (add domains or keywords above)"));
+                tr_full("当前无规则", "目前無規則", "No rules yet"));
         }
         return;
     }
@@ -1017,7 +1064,7 @@ void apply_app_theme() {
         ".tab-strip { background-color: #f0f0f4; padding: 5px 8px; border-bottom: 1px solid #d7d7de; }"
         ".tab-pill { background-color: transparent; border-radius: 7px; padding: 2px 4px; }"
         ".tab-pill:hover { background-color: #e3e3ea; }"
-        ".tab-pill-active { background-color: #ffffff; border: 1px solid #d2d2db; border-radius: 7px; padding: 2px 4px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }"
+        ".tab-pill-active { background-color: #ffffff; border: 1px solid #d2d2db; border-radius: 7px; padding: 2px 4px; }"
         ".nav-toolbar { background-color: #ffffff; border-bottom: 1px solid #dcdce4; padding: 6px 8px; }"
         ".omnibox { background-color: #f0f0f4; color: #15141a; border: 1px solid transparent; border-radius: 6px; padding: 5px 10px; }"
         ".omnibox:focus { background-color: #ffffff; border-color: #0060df; }"
@@ -1037,7 +1084,8 @@ void apply_app_theme() {
         "menu menuitem:hover { background-image: none; background-color: #e0ecff; color: #0060df; }"
         "menu menuitem:hover label { color: #0060df; }"
         "menu menuitem:disabled, menu menuitem:disabled label { color: #9b9ba8; }"
-        "menu separator { background-color: #e0e0e6; min-height: 1px; margin: 4px 6px; }";
+        "menu separator { background-color: #e0e0e6; min-height: 1px; margin: 4px 6px; }"
+        "menu arrow { min-width: 14px; min-height: 14px; padding: 2px; color: #5b5b66; }";
     const char* css_dark =
         "window, popover { background-color: #1c1b22; color: #fbfbfe; }"
         "button { background-image: none; background-color: #2b2a33; color: #fbfbfe; border: 1px solid #42414d; border-radius: 6px; padding: 5px 10px; }"
@@ -1071,7 +1119,8 @@ void apply_app_theme() {
         "menu menuitem:hover { background-image: none; background-color: #0060df; color: #ffffff; }"
         "menu menuitem:hover label { color: #ffffff; }"
         "menu menuitem:disabled, menu menuitem:disabled label { color: #6e6d7a; }"
-        "menu separator { background-color: #42414d; min-height: 1px; margin: 4px 6px; }";
+        "menu separator { background-color: #42414d; min-height: 1px; margin: 4px 6px; }"
+        "menu arrow { min-width: 14px; min-height: 14px; padding: 2px; color: #cfcfd8; }";
     gtk_css_provider_load_from_data(app_css, ui_theme == "dark" ? css_dark : css_light, -1, NULL);
     GdkScreen* screen = gdk_screen_get_default();
     if (screen && !app_css_installed) {
@@ -1087,6 +1136,20 @@ void apply_app_theme() {
 void update_navigation_state(GtkWidget* explicit_page) {
     GtkWidget* cur_page = explicit_page ? explicit_page : get_current_page_widget();
     const char* ptype = get_page_type(cur_page);
+
+    if (strcmp(ptype, "home") == 0) {
+        if (btn_back) { gtk_widget_set_sensitive(btn_back, FALSE); gtk_widget_queue_draw(btn_back); }
+        if (btn_forward) { gtk_widget_set_sensitive(btn_forward, FALSE); gtk_widget_queue_draw(btn_forward); }
+        if (btn_refresh) {
+            gtk_widget_show(btn_refresh);
+            gtk_widget_set_sensitive(btn_refresh, TRUE);
+            set_vector_icon_type(icon_refresh, ICON_REFRESH);
+            gtk_widget_set_tooltip_text(btn_refresh, tr_full("刷新主页", "重新整理主頁", "Reload home"));
+        }
+        if (btn_bookmark) gtk_widget_hide(btn_bookmark);
+        if (btn_sniffer_menu) gtk_widget_hide(btn_sniffer_menu);
+        return;
+    }
 
     if (strcmp(ptype, "preferences") == 0) {
         if (btn_back) {
@@ -1182,9 +1245,32 @@ void apply_ui_language() {
     }
     update_navigation_state();
     sync_tab_bar();
+    refresh_all_home_tabs();
 }
 
 void load_settings() {
+    ui_theme = "light";
+    ui_language = "zh";
+    search_engine.clear();
+    cookie_policy = "always";
+    permission_policy = "ask";
+    ignore_tls_errors = true;
+    adblock_enabled = false;
+    javascript_enabled = true;
+    webgl_enabled = true;
+    smooth_scrolling_enabled = true;
+    auto_load_images = true;
+    page_cache_enabled = true;
+    webaudio_enabled = true;
+    developer_extras_enabled = true;
+    media_requires_gesture = true;
+    resource_sniffer_enabled = true;
+    auto_clear_cache_on_exit = false;
+    home_bg_mode = "default";
+    home_wallpaper_file.clear();
+    home_search_opacity = 90.0;
+    home_show_bookmarks = true;
+    page_zoom_percent = 50.0;
     const char* xdg_dl = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
     if (xdg_dl && *xdg_dl) download_dir = xdg_dl;
 
@@ -1200,7 +1286,7 @@ void load_settings() {
         std::string value = trim_whitespace(line.substr(eq + 1));
         if (key == "theme" && (value == "light" || value == "dark")) ui_theme = value;
         else if (key == "language" && (value == "zh" || value == "en" || value == "zh-TW")) ui_language = value;
-        else if (key == "search_engine" && (value == "bing" || find_custom_search_engine(value) != nullptr)) search_engine = value;
+        else if (key == "search_engine") search_engine = (find_custom_search_engine(value) != nullptr) ? value : "";
         else if (key == "cookie_policy" && (value == "always" || value == "no_third_party" || value == "never")) cookie_policy = value;
         else if (key == "permission_policy" && (value == "ask" || value == "deny")) permission_policy = value;
         else if (key == "ignore_tls_errors") ignore_tls_errors = (value == "1");
@@ -1216,21 +1302,24 @@ void load_settings() {
         else if (key == "webaudio_enabled") webaudio_enabled = (value == "1");
         else if (key == "developer_extras_enabled") developer_extras_enabled = (value == "1");
         else if (key == "media_requires_gesture") media_requires_gesture = (value == "1");
+        else if (key == "home_bg_mode" && !value.empty()) home_bg_mode = value;
+        else if (key == "home_wallpaper_file") home_wallpaper_file = value;
+        else if (key == "home_search_opacity") home_search_opacity = std::max(10.0, std::min(100.0, atof(value.c_str())));
+        else if (key == "home_show_bookmarks") home_show_bookmarks = (value == "1");
         else if (key == "page_zoom_percent") page_zoom_percent = std::max(0.0, std::min(100.0, atof(value.c_str())));
-        else if (key == "zoom_setting_version") zoom_setting_version_seen = (value == "4");
     }
     fclose(f);
-    if (!zoom_setting_version_seen) page_zoom_percent = 50.0;
 }
 
 void save_settings() {
     FILE* f = fopen(settings_file.c_str(), "w");
     if (!f) return;
-    fprintf(f, "theme=%s\nlanguage=%s\nsearch_engine=%s\ncookie_policy=%s\npermission_policy=%s\nignore_tls_errors=%d\nadblock_enabled=%d\ndownload_dir=%s\njavascript_enabled=%d\nwebgl_enabled=%d\nmedia_requires_gesture=%d\nsmooth_scrolling_enabled=%d\nauto_load_images=%d\npage_cache_enabled=%d\nwebaudio_enabled=%d\ndeveloper_extras_enabled=%d\nresource_sniffer_enabled=%d\nauto_clear_cache_on_exit=%d\npage_zoom_percent=%.0f\nzoom_setting_version=4\n",
+    fprintf(f, "theme=%s\nlanguage=%s\nsearch_engine=%s\ncookie_policy=%s\npermission_policy=%s\nignore_tls_errors=%d\nadblock_enabled=%d\ndownload_dir=%s\njavascript_enabled=%d\nwebgl_enabled=%d\nmedia_requires_gesture=%d\nsmooth_scrolling_enabled=%d\nauto_load_images=%d\npage_cache_enabled=%d\nwebaudio_enabled=%d\ndeveloper_extras_enabled=%d\nresource_sniffer_enabled=%d\nauto_clear_cache_on_exit=%d\nhome_bg_mode=%s\nhome_wallpaper_file=%s\nhome_search_opacity=%.0f\nhome_show_bookmarks=%d\npage_zoom_percent=%.0f\n",
         ui_theme.c_str(), ui_language.c_str(), search_engine.c_str(), cookie_policy.c_str(), permission_policy.c_str(),
         ignore_tls_errors ? 1 : 0, adblock_enabled ? 1 : 0, download_dir.c_str(),
         javascript_enabled ? 1 : 0, webgl_enabled ? 1 : 0, media_requires_gesture ? 1 : 0,
-        (smooth_scrolling_enabled ? 1 : 0), (auto_load_images ? 1 : 0), (page_cache_enabled ? 1 : 0), (webaudio_enabled ? 1 : 0), (developer_extras_enabled ? 1 : 0), (resource_sniffer_enabled ? 1 : 0), (auto_clear_cache_on_exit ? 1 : 0), page_zoom_percent);
+        (smooth_scrolling_enabled ? 1 : 0), (auto_load_images ? 1 : 0), (page_cache_enabled ? 1 : 0), (webaudio_enabled ? 1 : 0), (developer_extras_enabled ? 1 : 0), (resource_sniffer_enabled ? 1 : 0), (auto_clear_cache_on_exit ? 1 : 0),
+        home_bg_mode.c_str(), home_wallpaper_file.c_str(), home_search_opacity, home_show_bookmarks ? 1 : 0, page_zoom_percent);
     fclose(f);
 }
 
@@ -1537,28 +1626,31 @@ void refresh_bookmark_ui() {
     }
 }
 
-void rebuild_bookmark_popover_ui() {
-    if (!bm_popover_listbox || !GTK_IS_LIST_BOX(bm_popover_listbox)) return;
-    GList* children = gtk_container_get_children(GTK_CONTAINER(bm_popover_listbox));
+static void rebuild_record_popover_list(GtkWidget* listbox, GtkWidget* popover,
+                                        const std::vector<RecordItem>& items,
+                                        IconType icon_type, const char* empty_text, int max_items) {
+    if (!listbox || !GTK_IS_LIST_BOX(listbox)) return;
+    GList* children = gtk_container_get_children(GTK_CONTAINER(listbox));
     for (GList* l = children; l != nullptr; l = l->next) {
         gtk_widget_destroy(GTK_WIDGET(l->data));
     }
     g_list_free(children);
 
-    if (bookmark_list.empty()) {
+    if (items.empty()) {
         GtkWidget* empty_row = gtk_list_box_row_new();
         gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(empty_row), FALSE);
         gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(empty_row), FALSE);
-        GtkWidget* lbl = gtk_label_new(tr_full("暂无书签", "暫無書籤", "No bookmarks yet"));
+        GtkWidget* lbl = gtk_label_new(empty_text);
         gtk_container_set_border_width(GTK_CONTAINER(lbl), 18);
         gtk_container_add(GTK_CONTAINER(empty_row), lbl);
         gtk_widget_show_all(empty_row);
-        gtk_list_box_insert(GTK_LIST_BOX(bm_popover_listbox), empty_row, -1);
+        gtk_list_box_insert(GTK_LIST_BOX(listbox), empty_row, -1);
         return;
     }
 
-    for (int i = (int)bookmark_list.size() - 1; i >= 0; --i) {
-        const auto& bm = bookmark_list[i];
+    int count = 0;
+    for (int i = (int)items.size() - 1; i >= 0 && (max_items < 0 || count < max_items); --i, ++count) {
+        const auto& item = items[i];
         GtkWidget* row = gtk_list_box_row_new();
         gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
         gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
@@ -1567,11 +1659,11 @@ void rebuild_bookmark_popover_ui() {
         gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
         gtk_widget_set_can_focus(btn, FALSE);
         gtk_style_context_add_class(gtk_widget_get_style_context(btn), "flat");
-        gtk_widget_set_tooltip_text(btn, bm.url.c_str());
+        gtk_widget_set_tooltip_text(btn, item.url.c_str());
 
         GtkWidget* hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_box_pack_start(GTK_BOX(hbox), create_vector_icon(ICON_STAR_FILLED, 14), FALSE, FALSE, 0);
-        std::string label_text = bm.title.empty() ? bm.url : bm.title;
+        gtk_box_pack_start(GTK_BOX(hbox), create_vector_icon(icon_type, 14), FALSE, FALSE, 0);
+        std::string label_text = item.title.empty() ? item.url : item.title;
         GtkWidget* lbl = gtk_label_new(label_text.c_str());
         gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
         gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
@@ -1579,26 +1671,25 @@ void rebuild_bookmark_popover_ui() {
         gtk_box_pack_start(GTK_BOX(hbox), lbl, TRUE, TRUE, 0);
         gtk_container_add(GTK_CONTAINER(btn), hbox);
 
-        std::string* url_copy = new std::string(bm.url);
+        struct PopClickCtx { GtkWidget* pop; std::string url; };
+        auto* ctx = new PopClickCtx{popover, item.url};
         g_signal_connect_data(btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer data) {
-            std::string* u = static_cast<std::string*>(data);
-            if (bm_popover) gtk_widget_hide(bm_popover);
-            if (u && !u->empty()) {
-                GtkWidget* cur_wv = get_current_webview();
-                if (cur_wv) {
-                    webkit_web_view_load_uri(WEBKIT_WEB_VIEW(cur_wv), u->c_str());
-                } else {
-                    add_tab(u->c_str());
-                }
-            }
-        }), url_copy, +[](gpointer data, GClosure*) {
-            delete static_cast<std::string*>(data);
+            auto* c = static_cast<PopClickCtx*>(data);
+            if (c->pop) gtk_widget_hide(c->pop);
+            if (!c->url.empty()) navigate_in_current_or_new_tab(c->url.c_str());
+        }), ctx, +[](gpointer data, GClosure*) {
+            delete static_cast<PopClickCtx*>(data);
         }, (GConnectFlags)0);
 
         gtk_container_add(GTK_CONTAINER(row), btn);
         gtk_widget_show_all(row);
-        gtk_list_box_insert(GTK_LIST_BOX(bm_popover_listbox), row, -1);
+        gtk_list_box_insert(GTK_LIST_BOX(listbox), row, -1);
     }
+}
+
+void rebuild_bookmark_popover_ui() {
+    rebuild_record_popover_list(bm_popover_listbox, bm_popover, bookmark_list,
+        ICON_STAR_FILLED, tr_full("暂无书签", "暫無書籤", "No bookmarks yet"), -1);
 }
 
 struct SniffedResource {
@@ -2054,68 +2145,8 @@ void rebuild_sniffer_popover_ui() {
 }
 
 void rebuild_history_popover_ui() {
-    if (!hist_popover_listbox || !GTK_IS_LIST_BOX(hist_popover_listbox)) return;
-    GList* children = gtk_container_get_children(GTK_CONTAINER(hist_popover_listbox));
-    for (GList* l = children; l != nullptr; l = l->next) {
-        gtk_widget_destroy(GTK_WIDGET(l->data));
-    }
-    g_list_free(children);
-
-    if (history_list.empty()) {
-        GtkWidget* empty_row = gtk_list_box_row_new();
-        gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(empty_row), FALSE);
-        gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(empty_row), FALSE);
-        GtkWidget* lbl = gtk_label_new(tr_full("暂无历史记录", "暫無歷史記錄", "No history yet"));
-        gtk_container_set_border_width(GTK_CONTAINER(lbl), 18);
-        gtk_container_add(GTK_CONTAINER(empty_row), lbl);
-        gtk_widget_show_all(empty_row);
-        gtk_list_box_insert(GTK_LIST_BOX(hist_popover_listbox), empty_row, -1);
-        return;
-    }
-
-    int count = 0;
-    for (int i = (int)history_list.size() - 1; i >= 0 && count < 100; --i, ++count) {
-        const auto& item = history_list[i];
-        GtkWidget* row = gtk_list_box_row_new();
-        gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), FALSE);
-        gtk_list_box_row_set_selectable(GTK_LIST_BOX_ROW(row), FALSE);
-
-        GtkWidget* btn = gtk_button_new();
-        gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
-        gtk_widget_set_can_focus(btn, FALSE);
-        gtk_style_context_add_class(gtk_widget_get_style_context(btn), "flat");
-        gtk_widget_set_tooltip_text(btn, item.url.c_str());
-
-        GtkWidget* hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-        gtk_box_pack_start(GTK_BOX(hbox), create_vector_icon(ICON_HISTORY, 14), FALSE, FALSE, 0);
-        std::string label_text = item.title.empty() ? item.url : item.title;
-        GtkWidget* lbl = gtk_label_new(label_text.c_str());
-        gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
-        gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
-        gtk_label_set_max_width_chars(GTK_LABEL(lbl), 32);
-        gtk_box_pack_start(GTK_BOX(hbox), lbl, TRUE, TRUE, 0);
-        gtk_container_add(GTK_CONTAINER(btn), hbox);
-
-        std::string* url_copy = new std::string(item.url);
-        g_signal_connect_data(btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer data) {
-            std::string* u = static_cast<std::string*>(data);
-            if (hist_popover) gtk_widget_hide(hist_popover);
-            if (u && !u->empty()) {
-                GtkWidget* cur_wv = get_current_webview();
-                if (cur_wv) {
-                    webkit_web_view_load_uri(WEBKIT_WEB_VIEW(cur_wv), u->c_str());
-                } else {
-                    add_tab(u->c_str());
-                }
-            }
-        }), url_copy, +[](gpointer data, GClosure*) {
-            delete static_cast<std::string*>(data);
-        }, (GConnectFlags)0);
-
-        gtk_container_add(GTK_CONTAINER(row), btn);
-        gtk_widget_show_all(row);
-        gtk_list_box_insert(GTK_LIST_BOX(hist_popover_listbox), row, -1);
-    }
+    rebuild_record_popover_list(hist_popover_listbox, hist_popover, history_list,
+        ICON_HISTORY, tr_full("暂无历史记录", "暫無歷史記錄", "No history yet"), 100);
 }
 
 void on_record_toggle(GtkCellRendererToggle* renderer, gchar* path_str, gpointer data) {
@@ -2305,6 +2336,7 @@ void on_record_delete_selected(GtkWidget*, gpointer) {
             if (index < (int)bookmark_list.size()) bookmark_list.erase(bookmark_list.begin() + index);
         }
         write_records(bookmark_file, bookmark_list);
+        refresh_all_home_tabs();
         refresh_bookmark_ui();
         update_navigation_state();
     } else if (pref_current_page == "cookies") {
@@ -2346,9 +2378,6 @@ void on_cookies_fetched(GObject* source_object, GAsyncResult* res, gpointer user
     }
     gtk_list_store_clear(cookie_store);
     clear_cached_cookies();
-    if (auto_clear_cache_on_exit) {
-        clear_dir_contents(base_dir + "/cache");
-    }
     if (cookies) {
         for (GList* l = cookies; l != nullptr; l = l->next) {
             SoupCookie* cookie = (SoupCookie*)l->data;
@@ -2397,6 +2426,7 @@ void on_bookmark(GtkWidget* w, gpointer d) {
             if (bookmark_list[i].url == uri) {
                 bookmark_list.erase(bookmark_list.begin() + i);
                 write_records(bookmark_file, bookmark_list);
+        refresh_all_home_tabs();
                 refresh_bookmark_ui();
                 update_navigation_state();
                 update_status_text(tr_full("已取消收藏", "已取消收藏", "Bookmark removed"), TRUE);
@@ -2405,6 +2435,7 @@ void on_bookmark(GtkWidget* w, gpointer d) {
         }
         bookmark_list.push_back({time_buf, t, uri});
         write_records(bookmark_file, bookmark_list);
+        refresh_all_home_tabs();
         refresh_bookmark_ui();
         update_navigation_state();
         update_status_text(tr_full("收藏成功", "收藏成功", "Bookmark added"), TRUE);
@@ -2414,6 +2445,7 @@ void on_bookmark(GtkWidget* w, gpointer d) {
 void apply_page_zoom(GtkWidget* view);
 
 const char* get_current_preferences_url() {
+    if (pref_current_page == "home") return "about:preferences#home";
     if (pref_current_page == "history") return "about:history";
     if (pref_current_page == "bookmarks") return "about:bookmarks";
     if (pref_current_page == "cookies") return "about:cookies";
@@ -2431,6 +2463,10 @@ gboolean on_url_entry_focus_out(GtkWidget* widget, GdkEventFocus* event, gpointe
     is_typing = FALSE;
     GtkWidget* cur_page = get_current_page_widget();
     const char* ptype = get_page_type(cur_page);
+    if (strcmp(ptype, "home") == 0) {
+        if (url_entry && GTK_IS_ENTRY(url_entry)) gtk_entry_set_text(GTK_ENTRY(url_entry), "");
+        return FALSE;
+    }
     if (strcmp(ptype, "preferences") == 0) {
         if (url_entry && GTK_IS_ENTRY(url_entry)) gtk_entry_set_text(GTK_ENTRY(url_entry), get_current_preferences_url());
         return FALSE;
@@ -2543,6 +2579,12 @@ static void on_unified_menu_item_activate(GtkMenuItem*, gpointer user_data) {
                 std::string selected_text = get_trimmed_entry_selection(editable);
                 if (!selected_text.empty()) {
                     std::string target = get_search_url(selected_text);
+                    if (target.empty()) {
+                        is_typing = FALSE;
+                        open_preferences_tab("search");
+                        update_status_text(tr_full("请先添加搜索引擎", "請先新增搜尋引擎", "Please add a search engine first"), TRUE);
+                        break;
+                    }
                     GtkWidget* target_wv = get_current_webview();
                     if (target_wv && WEBKIT_IS_WEB_VIEW(target_wv)) {
                         is_typing = FALSE;
@@ -2577,6 +2619,11 @@ static void on_unified_menu_item_activate(GtkMenuItem*, gpointer user_data) {
                 break;
             case ContextActionType::SearchSelected: {
                 std::string prefix = get_search_url_prefix();
+                if (prefix.empty()) {
+                    open_preferences_tab("search");
+                    update_status_text(tr_full("请先添加搜索引擎", "請先新增搜尋引擎", "Please add a search engine first"), TRUE);
+                    break;
+                }
                 std::string script =
                     "(()=>{const s=String(window.getSelection()).trim();"
                     "if(s){const p='" + json_escape_str(prefix) + "';"
@@ -3008,15 +3055,21 @@ void on_url_activate(GtkWidget* widget, gpointer data) {
         open_preferences_tab("cookies");
         return;
     }
+    if (raw == "about:home") {
+        is_typing = FALSE;
+        add_home_tab();
+        return;
+    }
 
     std::string target = resolve_input(raw.c_str());
     is_typing = FALSE;
-    GtkWidget* webview = get_current_webview();
-    if (webview) {
-        webkit_web_view_load_uri(WEBKIT_WEB_VIEW(webview), target.c_str());
-    } else {
-        add_tab(target.c_str());
+    if (target.empty()) {
+        if (!raw.empty()) {
+            update_status_text(tr_full("无搜索引擎，请输入完整网址", "無搜尋引擎，請輸入完整網址", "No search engine; enter full URL"), TRUE);
+        }
+        return;
     }
+    navigate_in_current_or_new_tab(target.c_str());
 }
 
 void apply_page_zoom(GtkWidget* view) {
@@ -3046,7 +3099,7 @@ void on_window_size_allocate(GtkWidget*, GtkAllocation*, gpointer) {
         g_source_remove(resize_timer_id);
         resize_timer_id = 0;
     }
-    resize_timer_id = g_timeout_add(150, delayed_webview_zoom, NULL);
+    resize_timer_id = g_timeout_add(40, delayed_webview_zoom, NULL);
 }
 
 void apply_zoom_to_all_tabs() {
@@ -3126,8 +3179,8 @@ static void run_selection_toolbar_script(WebKitWebView* view) {
       });
       button(labels.search, () => {
         const text=String(window.getSelection()).trim();
-        if (!text) return;
-        const p=window.__wbSearchUrl||'https://www.bing.com/search?q=';
+        const p=window.__wbSearchUrl||'';
+        if (!text || !p) return;
         location.href=p.includes('%s')?p.replace('%s',encodeURIComponent(text)):(p+encodeURIComponent(text));
       });
       button(labels.all, () => { document.execCommand('selectAll'); });
@@ -3192,7 +3245,7 @@ void close_tab_at_index(int page_idx) {
     if (page_idx < 0 || page_idx >= gtk_notebook_get_n_pages(GTK_NOTEBOOK(notebook))) return;
     gtk_notebook_remove_page(GTK_NOTEBOOK(notebook), page_idx);
     if (gtk_notebook_get_n_pages(GTK_NOTEBOOK(notebook)) == 0) {
-        add_tab(get_home_url().c_str());
+        add_home_tab();
     } else {
         sync_tab_bar();
         update_navigation_state();
@@ -3216,7 +3269,10 @@ void sync_tab_bar(int explicit_current) {
         std::string display_title;
 
         bool is_pref = (strcmp(ptype, "preferences") == 0);
-        if (is_pref) {
+        bool is_home = (strcmp(ptype, "home") == 0);
+        if (is_home) {
+            display_title = tr_full("新标签页", "新分頁", "New Tab");
+        } else if (is_pref) {
             if (pref_current_page == "history") display_title = tr_full("历史记录", "歷史記錄", "History");
             else if (pref_current_page == "bookmarks") display_title = tr_full("书签管理", "書籤管理", "Bookmarks");
             else if (pref_current_page == "cookies") display_title = tr_full("Cookies 管理", "Cookies 管理", "Cookies");
@@ -3238,12 +3294,21 @@ void sync_tab_bar(int explicit_current) {
         gtk_button_set_relief(GTK_BUTTON(tab_btn), GTK_RELIEF_NONE);
         gtk_style_context_add_class(gtk_widget_get_style_context(tab_btn), "flat");
         GtkWidget* tab_inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
-        if (is_pref) {
+        if (is_home) {
+            GdkPixbuf* logo_pb = get_cached_app_icon(14);
+            if (logo_pb) {
+                GtkWidget* logo_img = gtk_image_new_from_pixbuf(logo_pb);
+                gtk_widget_set_halign(logo_img, GTK_ALIGN_CENTER);
+                gtk_widget_set_valign(logo_img, GTK_ALIGN_CENTER);
+                gtk_box_pack_start(GTK_BOX(tab_inner), logo_img, FALSE, FALSE, 0);
+            } else {
+                gtk_box_pack_start(GTK_BOX(tab_inner), create_vector_icon(ICON_APP_LOGO, 14), FALSE, FALSE, 0);
+            }
+        } else if (is_pref) {
             if (pref_current_page == "about") {
-                GdkPixbuf* logo_pb = gdk_pixbuf_new_from_file_at_scale(app_icon_path.c_str(), 14, 14, TRUE, NULL);
+                GdkPixbuf* logo_pb = get_cached_app_icon(14);
                 if (logo_pb) {
                     GtkWidget* logo_img = gtk_image_new_from_pixbuf(logo_pb);
-                    g_object_unref(logo_pb);
                     gtk_widget_set_halign(logo_img, GTK_ALIGN_CENTER);
                     gtk_widget_set_valign(logo_img, GTK_ALIGN_CENTER);
                     gtk_box_pack_start(GTK_BOX(tab_inner), logo_img, FALSE, FALSE, 0);
@@ -3299,7 +3364,7 @@ void sync_tab_bar(int explicit_current) {
     gtk_style_context_add_class(gtk_widget_get_style_context(add_btn), "flat");
     gtk_widget_set_tooltip_text(add_btn, tr_full("新建标签页", "新增分頁", "New tab"));
     g_signal_connect(add_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
-        add_tab(get_home_url().c_str());
+        add_home_tab();
     }), NULL);
     gtk_box_pack_start(GTK_BOX(tab_bar_box), add_btn, FALSE, FALSE, 0);
 
@@ -3580,8 +3645,301 @@ gboolean on_permission_request(WebKitWebView* web_view, WebKitPermissionRequest*
     return TRUE;
 }
 
-void add_tab(const char* url) {
-    if (!notebook || !GTK_IS_NOTEBOOK(notebook) || !web_context) return;
+static bool home_bg_is_dark_for_mode(const std::string& mode) {
+    if (mode == "light") return false;
+    if (mode == "dark") return true;
+    return ui_theme == "dark"; // default (auto) or custom
+}
+
+static bool home_bg_is_dark() {
+    return home_bg_is_dark_for_mode(home_bg_mode);
+}
+
+static void draw_home_background(cairo_t* cr, int w, int h, const std::string& mode, GdkPixbuf* pb) {
+    if (w <= 0 || h <= 0) return;
+
+    if (mode == "custom" && pb) {
+        int pw = gdk_pixbuf_get_width(pb);
+        int ph = gdk_pixbuf_get_height(pb);
+        if (pw > 0 && ph > 0) {
+            cairo_save(cr);
+            cairo_scale(cr, (double)w / (double)pw, (double)h / (double)ph);
+            gdk_cairo_set_source_pixbuf(cr, pb, 0, 0);
+            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+            cairo_paint(cr);
+            cairo_restore(cr);
+            return;
+        }
+    }
+
+    double r1 = 0.976, g1 = 0.976, b1 = 0.984;
+    double r2 = 0.941, g2 = 0.941, b2 = 0.961;
+    if (mode == "dark" || (mode != "light" && ui_theme == "dark")) {
+        r1 = 0.145; g1 = 0.141; b1 = 0.188; r2 = 0.090; g2 = 0.086; b2 = 0.110;
+    }
+
+    cairo_pattern_t* pat = cairo_pattern_create_linear(0, 0, w, h);
+    cairo_pattern_add_color_stop_rgb(pat, 0.0, r1, g1, b1);
+    cairo_pattern_add_color_stop_rgb(pat, 1.0, r2, g2, b2);
+    cairo_set_source(cr, pat);
+    cairo_paint(cr);
+    cairo_pattern_destroy(pat);
+}
+
+static gboolean on_home_bg_draw(GtkWidget* widget, cairo_t* cr, gpointer data) {
+    GtkWidget* home_page = GTK_WIDGET(data);
+    const int w = gtk_widget_get_allocated_width(widget);
+    const int h = gtk_widget_get_allocated_height(widget);
+    if (w <= 0 || h <= 0) return FALSE;
+
+    if (home_bg_mode == "custom" && home_page) {
+        GdkPixbuf* pb = static_cast<GdkPixbuf*>(g_object_get_data(G_OBJECT(home_page), "wb_home_wp_pixbuf"));
+        if (pb) {
+            cairo_surface_t* cached_surf = static_cast<cairo_surface_t*>(g_object_get_data(G_OBJECT(home_page), "wb_home_wp_scaled_surf"));
+            int cw = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(home_page), "wb_home_wp_scaled_w"));
+            int ch = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(home_page), "wb_home_wp_scaled_h"));
+            if (!cached_surf || cw != w || ch != h) {
+                cairo_surface_t* new_surf = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w, h);
+                cairo_t* scr = cairo_create(new_surf);
+                draw_home_background(scr, w, h, "custom", pb);
+                cairo_destroy(scr);
+                g_object_set_data_full(G_OBJECT(home_page), "wb_home_wp_scaled_surf", new_surf, (GDestroyNotify)cairo_surface_destroy);
+                g_object_set_data(G_OBJECT(home_page), "wb_home_wp_scaled_w", GINT_TO_POINTER(w));
+                g_object_set_data(G_OBJECT(home_page), "wb_home_wp_scaled_h", GINT_TO_POINTER(h));
+                cached_surf = new_surf;
+            }
+            cairo_set_source_surface(cr, cached_surf, 0, 0);
+            cairo_paint(cr);
+            return FALSE;
+        }
+    }
+
+    draw_home_background(cr, w, h, home_bg_mode, nullptr);
+    return FALSE;
+}
+
+static void sync_home_wp_controls(bool force_reload = false) {
+    const gchar* cur_bg = pref_home_bg_combo ? gtk_combo_box_get_active_id(GTK_COMBO_BOX(pref_home_bg_combo)) : nullptr;
+    bool is_custom = (cur_bg && strcmp(cur_bg, "custom") == 0);
+    bool has_wp = !pref_pending_wallpaper_file.empty();
+    if (is_custom && has_wp) {
+        if (force_reload || !pref_home_preview_pixbuf || pref_home_preview_loaded_file != pref_pending_wallpaper_file) {
+            if (pref_home_preview_pixbuf) {
+                g_object_unref(pref_home_preview_pixbuf);
+                pref_home_preview_pixbuf = nullptr;
+            }
+            std::string wp_path = base_dir + "/home/" + pref_pending_wallpaper_file;
+            if (g_file_test(wp_path.c_str(), G_FILE_TEST_EXISTS)) {
+                pref_home_preview_pixbuf = gdk_pixbuf_new_from_file_at_scale(wp_path.c_str(), 260, 146, FALSE, NULL);
+                pref_home_preview_loaded_file = pref_pending_wallpaper_file;
+            } else {
+                has_wp = false;
+                pref_pending_wallpaper_file.clear();
+                pref_home_preview_loaded_file.clear();
+            }
+        }
+    } else if (!has_wp && pref_home_preview_pixbuf) {
+        g_object_unref(pref_home_preview_pixbuf);
+        pref_home_preview_pixbuf = nullptr;
+        pref_home_preview_loaded_file.clear();
+    }
+    if (pref_home_wp_title_lbl) gtk_widget_set_visible(pref_home_wp_title_lbl, is_custom);
+    if (pref_home_wp_row) gtk_widget_set_visible(pref_home_wp_row, is_custom);
+    if (pref_home_wp_btn) gtk_widget_set_visible(pref_home_wp_btn, is_custom && !has_wp);
+    if (pref_home_wp_label) {
+        gtk_label_set_text(GTK_LABEL(pref_home_wp_label), has_wp ? pref_pending_wallpaper_file.c_str() : "");
+        gtk_widget_set_visible(pref_home_wp_label, is_custom && has_wp);
+    }
+    if (pref_home_wp_del_btn) gtk_widget_set_visible(pref_home_wp_del_btn, is_custom && has_wp);
+    if (pref_home_preview_da) gtk_widget_queue_draw(pref_home_preview_da);
+}
+
+static gboolean on_home_preview_draw(GtkWidget* widget, cairo_t* cr, gpointer) {
+    const int w = gtk_widget_get_allocated_width(widget);
+    const int h = gtk_widget_get_allocated_height(widget);
+    if (w <= 0 || h <= 0) return FALSE;
+
+    const gchar* cur_bg = pref_home_bg_combo ? gtk_combo_box_get_active_id(GTK_COMBO_BOX(pref_home_bg_combo)) : nullptr;
+    std::string mode = cur_bg ? cur_bg : home_bg_mode;
+
+    // Rounded preview clip
+    double rad = 8.0;
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, w - rad, rad, rad, -M_PI / 2, 0);
+    cairo_arc(cr, w - rad, h - rad, rad, 0, M_PI / 2);
+    cairo_arc(cr, rad, h - rad, rad, M_PI / 2, M_PI);
+    cairo_arc(cr, rad, rad, rad, M_PI, 3 * M_PI / 2);
+    cairo_close_path(cr);
+    cairo_save(cr);
+    cairo_clip(cr);
+
+    draw_home_background(cr, w, h, mode, pref_home_preview_pixbuf);
+
+    // Mini mockup of WebBrowser title + search box
+    bool dark_bg = home_bg_is_dark_for_mode(mode);
+    cairo_set_source_rgba(cr, dark_bg ? 0.98 : 0.10, dark_bg ? 0.98 : 0.10, dark_bg ? 0.99 : 0.12, 0.90);
+    cairo_arc(cr, w * 0.5 - 38, h * 0.36, 7.0, 0, 2 * M_PI);
+    cairo_fill(cr);
+    cairo_rectangle(cr, w * 0.5 - 24, h * 0.36 - 4, 58, 8);
+    cairo_fill(cr);
+
+    double op = pref_home_opacity_scale ? gtk_range_get_value(GTK_RANGE(pref_home_opacity_scale)) : home_search_opacity;
+    double alpha = std::max(0.10, std::min(1.0, op / 100.0));
+    if (ui_theme == "dark") cairo_set_source_rgba(cr, 0.17, 0.165, 0.20, alpha);
+    else cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, alpha);
+    double bw = w * 0.62, bh = 18.0;
+    double bx = (w - bw) * 0.5, by = h * 0.52;
+    cairo_rectangle(cr, bx, by, bw, bh);
+    cairo_fill(cr);
+
+    cairo_restore(cr);
+
+    cairo_set_source_rgba(cr, 0.5, 0.5, 0.55, 0.45);
+    cairo_set_line_width(cr, 1.0);
+    cairo_new_sub_path(cr);
+    cairo_arc(cr, w - rad, rad, rad, -M_PI / 2, 0);
+    cairo_arc(cr, w - rad, h - rad, rad, 0, M_PI / 2);
+    cairo_arc(cr, rad, h - rad, rad, M_PI / 2, M_PI);
+    cairo_arc(cr, rad, rad, rad, M_PI, 3 * M_PI / 2);
+    cairo_close_path(cr);
+    cairo_stroke(cr);
+    return FALSE;
+}
+
+void refresh_home_page_ui(GtkWidget* home_page) {
+    if (!home_page || !GTK_IS_OVERLAY(home_page)) return;
+    if (strcmp(get_page_type(home_page), "home") != 0) return;
+
+    // Reload wallpaper pixbuf if custom
+    GdkPixbuf* wp_pb = nullptr;
+    if (home_bg_mode == "custom" && !home_wallpaper_file.empty()) {
+        std::string full_wp = base_dir + "/home/" + home_wallpaper_file;
+        if (g_file_test(full_wp.c_str(), G_FILE_TEST_EXISTS)) {
+            wp_pb = gdk_pixbuf_new_from_file(full_wp.c_str(), NULL);
+        }
+    }
+    g_object_set_data_full(G_OBJECT(home_page), "wb_home_wp_pixbuf", wp_pb, wp_pb ? g_object_unref : NULL);
+    g_object_set_data(G_OBJECT(home_page), "wb_home_wp_scaled_surf", nullptr);
+
+    GtkWidget* bg_da = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(home_page), "wb_home_bg_da"));
+    if (bg_da) gtk_widget_queue_draw(bg_da);
+
+    GtkWidget* brand_lbl = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(home_page), "wb_home_brand_lbl"));
+    if (brand_lbl) {
+        GtkCssProvider* lp = gtk_css_provider_new();
+        const char* txt_color = home_bg_is_dark() ? "#fbfbfe" : "#15141a";
+        const char* shadow = "";
+        std::string lcss = std::string("label { font-size: 30px; font-weight: bold; color: ") + txt_color + "; " + shadow + " }";
+        gtk_css_provider_load_from_data(lp, lcss.c_str(), -1, NULL);
+        GtkCssProvider* old_lp = static_cast<GtkCssProvider*>(g_object_get_data(G_OBJECT(brand_lbl), "wb_home_css"));
+        if (old_lp) gtk_style_context_remove_provider(gtk_widget_get_style_context(brand_lbl), GTK_STYLE_PROVIDER(old_lp));
+        gtk_style_context_add_provider(gtk_widget_get_style_context(brand_lbl), GTK_STYLE_PROVIDER(lp), GTK_STYLE_PROVIDER_PRIORITY_USER);
+        g_object_set_data_full(G_OBJECT(brand_lbl), "wb_home_css", lp, g_object_unref);
+    }
+
+    GtkWidget* home_entry = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(home_page), "wb_home_entry"));
+    if (home_entry && GTK_IS_ENTRY(home_entry)) {
+        gtk_entry_set_placeholder_text(GTK_ENTRY(home_entry),
+            has_search_engine()
+                ? tr_full("搜索或输入网址", "搜尋或輸入網址", "Search or enter address")
+                : tr_full("输入完整网址", "輸入完整網址", "Enter full URL"));
+
+        double alpha = std::max(0.10, std::min(1.0, home_search_opacity / 100.0));
+        char css_buf[512];
+        if (ui_theme == "dark") {
+            snprintf(css_buf, sizeof(css_buf),
+                "entry { background-image: none; background-color: rgba(43, 42, 51, %.2f); color: #fbfbfe; border: 1px solid rgba(255, 255, 255, 0.20); border-radius: 12px; padding: 11px 16px; font-size: 15px; }"
+                "entry:focus { border-color: #00ddff; }", alpha);
+        } else {
+            snprintf(css_buf, sizeof(css_buf),
+                "entry { background-image: none; background-color: rgba(255, 255, 255, %.2f); color: #15141a; border: 1px solid rgba(0, 0, 0, 0.16); border-radius: 12px; padding: 11px 16px; font-size: 15px; }"
+                "entry:focus { border-color: #0060df; }", alpha);
+        }
+        GtkCssProvider* ep = gtk_css_provider_new();
+        gtk_css_provider_load_from_data(ep, css_buf, -1, NULL);
+        GtkCssProvider* old_ep = static_cast<GtkCssProvider*>(g_object_get_data(G_OBJECT(home_entry), "wb_home_css"));
+        if (old_ep) gtk_style_context_remove_provider(gtk_widget_get_style_context(home_entry), GTK_STYLE_PROVIDER(old_ep));
+        gtk_style_context_add_provider(gtk_widget_get_style_context(home_entry), GTK_STYLE_PROVIDER(ep), GTK_STYLE_PROVIDER_PRIORITY_USER);
+        g_object_set_data_full(G_OBJECT(home_entry), "wb_home_css", ep, g_object_unref);
+    }
+
+    GtkWidget* bm_flow = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(home_page), "wb_home_bm_flow"));
+    if (bm_flow && GTK_IS_FLOW_BOX(bm_flow)) {
+        GList* children = gtk_container_get_children(GTK_CONTAINER(bm_flow));
+        for (GList* l = children; l != nullptr; l = l->next) {
+            gtk_widget_destroy(GTK_WIDGET(l->data));
+        }
+        g_list_free(children);
+
+        if (!home_show_bookmarks || bookmark_list.empty()) {
+            gtk_widget_hide(bm_flow);
+        } else {
+            double alpha = std::max(0.15, std::min(1.0, home_search_opacity / 100.0));
+            char bcss_buf[384];
+            if (ui_theme == "dark") {
+                snprintf(bcss_buf, sizeof(bcss_buf),
+                    "button { background-image: none; background-color: rgba(43, 42, 51, %.2f); color: #fbfbfe; border: 1px solid rgba(255,255,255,0.14); border-radius: 10px; padding: 6px 12px; }"
+                    "button:hover { background-color: rgba(66, 65, 77, %.2f); }", alpha, std::min(1.0, alpha + 0.12));
+            } else {
+                snprintf(bcss_buf, sizeof(bcss_buf),
+                    "button { background-image: none; background-color: rgba(255, 255, 255, %.2f); color: #15141a; border: 1px solid rgba(0,0,0,0.12); border-radius: 10px; padding: 6px 12px; }"
+                    "button:hover { background-color: rgba(240, 240, 244, %.2f); }", alpha, std::min(1.0, alpha + 0.12));
+            }
+
+            int shown = 0;
+            for (int i = (int)bookmark_list.size() - 1; i >= 0 && shown < 12; --i, ++shown) {
+                const auto& bm = bookmark_list[i];
+                GtkWidget* b = gtk_button_new();
+                gtk_widget_set_can_focus(b, FALSE);
+                gtk_widget_set_tooltip_text(b, bm.url.c_str());
+
+                GtkCssProvider* bp = gtk_css_provider_new();
+                gtk_css_provider_load_from_data(bp, bcss_buf, -1, NULL);
+                gtk_style_context_add_provider(gtk_widget_get_style_context(b), GTK_STYLE_PROVIDER(bp), GTK_STYLE_PROVIDER_PRIORITY_USER);
+                g_object_unref(bp);
+
+                GtkWidget* hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+                gtk_box_pack_start(GTK_BOX(hbox), create_vector_icon(ICON_STAR_FILLED, 14), FALSE, FALSE, 0);
+                std::string t = bm.title.empty() ? bm.url : bm.title;
+                GtkWidget* lbl = gtk_label_new(t.c_str());
+                gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+                gtk_label_set_max_width_chars(GTK_LABEL(lbl), 14);
+                gtk_box_pack_start(GTK_BOX(hbox), lbl, FALSE, FALSE, 0);
+                gtk_container_add(GTK_CONTAINER(b), hbox);
+
+                std::string* url_copy = new std::string(bm.url);
+                g_signal_connect_data(b, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+                    std::string* u = static_cast<std::string*>(data);
+                    if (u && !u->empty()) navigate_in_current_or_new_tab(u->c_str());
+                }), url_copy, +[](gpointer data, GClosure*) {
+                    delete static_cast<std::string*>(data);
+                }, (GConnectFlags)0);
+
+                gtk_widget_show_all(b);
+                gtk_flow_box_insert(GTK_FLOW_BOX(bm_flow), b, -1);
+            }
+            gtk_widget_show(bm_flow);
+        }
+    }
+
+    GtkWidget* set_btn = static_cast<GtkWidget*>(g_object_get_data(G_OBJECT(home_page), "wb_home_settings_btn"));
+    if (set_btn) {
+        gtk_widget_set_tooltip_text(set_btn, tr_full("主页设置", "主頁設定", "Home Settings"));
+    }
+}
+
+void refresh_all_home_tabs() {
+    if (!notebook || !GTK_IS_NOTEBOOK(notebook)) return;
+    const int n = gtk_notebook_get_n_pages(GTK_NOTEBOOK(notebook));
+    for (int i = 0; i < n; ++i) {
+        GtkWidget* page = gtk_notebook_get_nth_page(GTK_NOTEBOOK(notebook), i);
+        if (page && strcmp(get_page_type(page), "home") == 0) {
+            refresh_home_page_ui(page);
+        }
+    }
+}
+
+static GtkWidget* create_web_tab_vbox(const char* url) {
     GtkWidget* webview = GTK_WIDGET(g_object_new(
         WEBKIT_TYPE_WEB_VIEW,
         "web-context", web_context,
@@ -3634,13 +3992,123 @@ void add_tab(const char* url) {
     gtk_box_pack_start(GTK_BOX(vbox), webview, TRUE, TRUE, 0);
     gtk_widget_show_all(vbox);
 
-    int page = gtk_notebook_append_page(GTK_NOTEBOOK(notebook), vbox, NULL);
-    gtk_widget_show_all(vbox);
-    gtk_notebook_set_current_page(GTK_NOTEBOOK(notebook), page);
-    std::string target_url = (url && *url) ? url : get_home_url();
+    std::string target_url = (url && *url) ? url : "about:blank";
     webkit_web_view_load_uri(WEBKIT_WEB_VIEW(webview), target_url.c_str());
+    return vbox;
+}
+
+static void replace_home_tab_with_web(GtkWidget* home_page, const char* url) {
+    if (!notebook || !GTK_IS_NOTEBOOK(notebook) || !home_page) return;
+    gint idx = gtk_notebook_page_num(GTK_NOTEBOOK(notebook), home_page);
+    if (idx < 0) {
+        add_tab(url);
+        return;
+    }
+    GtkWidget* vbox = create_web_tab_vbox(url);
+    gint new_idx = gtk_notebook_insert_page(GTK_NOTEBOOK(notebook), vbox, NULL, idx);
+    gtk_notebook_set_current_page(GTK_NOTEBOOK(notebook), new_idx);
+    gtk_notebook_remove_page(GTK_NOTEBOOK(notebook), new_idx + 1);
     sync_tab_bar();
     update_navigation_state();
+}
+
+void add_home_tab() {
+    if (!notebook || !GTK_IS_NOTEBOOK(notebook)) return;
+
+    GtkWidget* home_overlay = gtk_overlay_new();
+    g_object_set_data(G_OBJECT(home_overlay), "wb_page_type", (gpointer)"home");
+    gtk_widget_set_hexpand(home_overlay, TRUE);
+    gtk_widget_set_vexpand(home_overlay, TRUE);
+
+    GtkWidget* bg_da = gtk_drawing_area_new();
+    gtk_widget_set_hexpand(bg_da, TRUE);
+    gtk_widget_set_vexpand(bg_da, TRUE);
+    g_signal_connect(bg_da, "draw", G_CALLBACK(on_home_bg_draw), home_overlay);
+    gtk_container_add(GTK_CONTAINER(home_overlay), bg_da);
+    g_object_set_data(G_OBJECT(home_overlay), "wb_home_bg_da", bg_da);
+
+    GtkWidget* center_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 20);
+    gtk_widget_set_halign(center_box, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(center_box, GTK_ALIGN_CENTER);
+    gtk_container_set_border_width(GTK_CONTAINER(center_box), 24);
+
+    // Logo + WebBrowser
+    GtkWidget* brand_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_widget_set_halign(brand_row, GTK_ALIGN_CENTER);
+    GdkPixbuf* logo_pb = get_cached_app_icon(52);
+    if (logo_pb) {
+        GtkWidget* logo_img = gtk_image_new_from_pixbuf(logo_pb);
+        gtk_box_pack_start(GTK_BOX(brand_row), logo_img, FALSE, FALSE, 0);
+    } else {
+        gtk_box_pack_start(GTK_BOX(brand_row), create_vector_icon(ICON_APP_LOGO, 52), FALSE, FALSE, 0);
+    }
+    GtkWidget* brand_lbl = gtk_label_new("WebBrowser");
+    g_object_set_data(G_OBJECT(home_overlay), "wb_home_brand_lbl", brand_lbl);
+    gtk_box_pack_start(GTK_BOX(brand_row), brand_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(center_box), brand_row, FALSE, FALSE, 0);
+
+    // Search / URL input box
+    GtkWidget* home_entry = gtk_entry_new();
+    gtk_widget_set_size_request(home_entry, 460, -1);
+    gtk_widget_set_halign(home_entry, GTK_ALIGN_CENTER);
+    g_object_set_data(G_OBJECT(home_overlay), "wb_home_entry", home_entry);
+    g_signal_connect(home_entry, "populate-popup", G_CALLBACK(on_url_entry_populate_popup), NULL);
+    g_signal_connect(home_entry, "activate", G_CALLBACK(+[](GtkWidget* e, gpointer) {
+        std::string raw = trim_whitespace(gtk_entry_get_text(GTK_ENTRY(e)));
+        if (raw.empty()) return;
+        std::string target = resolve_input(raw.c_str());
+        if (target.empty()) {
+            update_status_text(tr_full("无搜索引擎，请输入完整网址", "無搜尋引擎，請輸入完整網址", "No search engine; enter full URL"), TRUE);
+            return;
+        }
+        navigate_in_current_or_new_tab(target.c_str());
+    }), NULL);
+    gtk_box_pack_start(GTK_BOX(center_box), home_entry, FALSE, FALSE, 0);
+
+    // Bookmarks flowbox below search box
+    GtkWidget* bm_flow = gtk_flow_box_new();
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(bm_flow), GTK_SELECTION_NONE);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(bm_flow), 4);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(bm_flow), 8);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(bm_flow), 8);
+    gtk_widget_set_halign(bm_flow, GTK_ALIGN_CENTER);
+    gtk_widget_set_size_request(bm_flow, 520, -1);
+    gtk_widget_set_no_show_all(bm_flow, TRUE);
+    g_object_set_data(G_OBJECT(home_overlay), "wb_home_bm_flow", bm_flow);
+    gtk_box_pack_start(GTK_BOX(center_box), bm_flow, FALSE, FALSE, 0);
+
+    gtk_overlay_add_overlay(GTK_OVERLAY(home_overlay), center_box);
+
+    // Bottom-right Settings button
+    GtkWidget* set_btn = gtk_button_new();
+    gtk_container_add(GTK_CONTAINER(set_btn), create_vector_icon(ICON_SETTINGS, 20));
+    gtk_widget_set_can_focus(set_btn, FALSE);
+    gtk_widget_set_halign(set_btn, GTK_ALIGN_END);
+    gtk_widget_set_valign(set_btn, GTK_ALIGN_END);
+    gtk_widget_set_margin_end(set_btn, 18);
+    gtk_widget_set_margin_bottom(set_btn, 18);
+    g_object_set_data(G_OBJECT(home_overlay), "wb_home_settings_btn", set_btn);
+    g_signal_connect(set_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        open_preferences_tab("home");
+    }), NULL);
+    gtk_overlay_add_overlay(GTK_OVERLAY(home_overlay), set_btn);
+
+    gtk_widget_show_all(home_overlay);
+    refresh_home_page_ui(home_overlay);
+
+    int page = gtk_notebook_append_page(GTK_NOTEBOOK(notebook), home_overlay, NULL);
+    gtk_notebook_set_current_page(GTK_NOTEBOOK(notebook), page);
+}
+
+void add_tab(const char* url) {
+    if (!notebook || !GTK_IS_NOTEBOOK(notebook) || !web_context) return;
+    if (!url || !*url) {
+        add_home_tab();
+        return;
+    }
+    GtkWidget* vbox = create_web_tab_vbox(url);
+    int page = gtk_notebook_append_page(GTK_NOTEBOOK(notebook), vbox, NULL);
+    gtk_notebook_set_current_page(GTK_NOTEBOOK(notebook), page);
 }
 
 static std::string get_pref_ad_buffer_text() {
@@ -3675,6 +4143,20 @@ void update_pref_action_bars_visibility() {
         }
         if (pref_download_dir_entry && trim_whitespace(gtk_entry_get_text(GTK_ENTRY(pref_download_dir_entry))) != download_dir) dirty = true;
         gtk_widget_set_visible(pref_gen_action_bar, dirty);
+    }
+    if (pref_home_action_bar) {
+        bool dirty = false;
+        if (pref_home_bg_combo) {
+            const gchar* id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(pref_home_bg_combo));
+            if (id && home_bg_mode != id) dirty = true;
+        }
+        if (pref_pending_wallpaper_file != home_wallpaper_file) dirty = true;
+        if (pref_home_opacity_scale) {
+            double val = gtk_range_get_value(GTK_RANGE(pref_home_opacity_scale));
+            if (std::lround(val) != std::lround(home_search_opacity)) dirty = true;
+        }
+        if (pref_home_bookmarks_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_home_bookmarks_check)) != home_show_bookmarks) dirty = true;
+        gtk_widget_set_visible(pref_home_action_bar, dirty);
     }
     if (pref_srch_action_bar) {
         bool dirty = false;
@@ -3713,17 +4195,33 @@ void update_pref_action_bars_visibility() {
         if (pref_auto_clear_cache_check && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_auto_clear_cache_check)) != auto_clear_cache_on_exit) dirty = true;
         gtk_widget_set_visible(pref_dev_action_bar, dirty);
     }
+    pref_any_dirty =
+        (pref_gen_action_bar && gtk_widget_get_visible(pref_gen_action_bar)) ||
+        (pref_home_action_bar && gtk_widget_get_visible(pref_home_action_bar)) ||
+        (pref_srch_action_bar && gtk_widget_get_visible(pref_srch_action_bar)) ||
+        (pref_priv_action_bar && gtk_widget_get_visible(pref_priv_action_bar)) ||
+        (pref_dev_action_bar && gtk_widget_get_visible(pref_dev_action_bar));
 }
 
-void reset_all_pref_drafts() {
+void reset_all_pref_drafts(bool force = false) {
+    if (!force && !pref_any_dirty) return;
     pref_syncing_ui = true;
     if (pref_theme_combo) gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_theme_combo), ui_theme.c_str());
     if (pref_lang_combo) gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_lang_combo), ui_language.c_str());
     if (pref_zoom_scale) gtk_range_set_value(GTK_RANGE(pref_zoom_scale), page_zoom_percent);
     if (pref_download_dir_entry) gtk_entry_set_text(GTK_ENTRY(pref_download_dir_entry), download_dir.c_str());
+    pref_pending_wallpaper_file = home_wallpaper_file;
+    if (pref_home_bg_combo) {
+        if (!gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_home_bg_combo), home_bg_mode.c_str())) {
+            gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_home_bg_combo), "default");
+        }
+    }
+    sync_home_wp_controls(force);
+    if (pref_home_opacity_scale) gtk_range_set_value(GTK_RANGE(pref_home_opacity_scale), home_search_opacity);
+    if (pref_home_bookmarks_check) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_home_bookmarks_check), home_show_bookmarks);
     if (pref_search_combo) {
         if (!gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), search_engine.c_str())) {
-            gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), "bing");
+            gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), "");
         }
     }
     if (pref_cookie_combo) gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_cookie_combo), cookie_policy.c_str());
@@ -3769,8 +4267,16 @@ static GtkWidget* create_pref_action_bar(GCallback on_apply_cb) {
 void on_switch_page(GtkNotebook* nb, GtkWidget* page, guint page_num, gpointer data) {
     is_typing = FALSE;
     const char* ptype = get_page_type(page);
-    if (strcmp(ptype, "preferences") != 0) {
+    if (preferences_page && strcmp(ptype, "preferences") != 0) {
         reset_all_pref_drafts();
+    }
+    if (strcmp(ptype, "home") == 0) {
+        if (url_entry && GTK_IS_ENTRY(url_entry)) gtk_entry_set_text(GTK_ENTRY(url_entry), "");
+        if (progress_bar) gtk_widget_hide(progress_bar);
+        if (status_overlay) gtk_widget_hide(status_overlay);
+        sync_tab_bar((int)page_num);
+        update_navigation_state(page);
+        return;
     }
     if (strcmp(ptype, "preferences") == 0) {
         if (url_entry && GTK_IS_ENTRY(url_entry)) gtk_entry_set_text(GTK_ENTRY(url_entry), get_current_preferences_url());
@@ -3804,45 +4310,45 @@ void on_switch_page(GtkNotebook* nb, GtkWidget* page, guint page_num, gpointer d
     update_navigation_state(page);
 }
 
-void on_back(GtkWidget* w, gpointer d) {
-    GtkWidget* cur_page = get_current_page_widget();
-    const char* ptype = get_page_type(cur_page);
-    if (strcmp(ptype, "preferences") == 0 && preferences_sidebar && !pref_back_stack.empty()) {
-        std::string prev = pref_back_stack.back();
-        pref_back_stack.pop_back();
-        if (!pref_current_page.empty()) pref_forward_stack.push_back(pref_current_page);
-        pref_navigating_history = true;
-        open_preferences_tab(prev.c_str());
-        pref_navigating_history = false;
-        update_navigation_state();
-        return;
-    }
-
-    GtkWidget* wv = get_webview_from_page(cur_page);
-    if (wv) webkit_web_view_go_back(WEBKIT_WEB_VIEW(wv));
+static void navigate_pref_history(bool forward) {
+    auto& src = forward ? pref_forward_stack : pref_back_stack;
+    auto& dst = forward ? pref_back_stack : pref_forward_stack;
+    if (!preferences_sidebar || src.empty()) return;
+    std::string target = src.back();
+    src.pop_back();
+    if (!pref_current_page.empty()) dst.push_back(pref_current_page);
+    pref_navigating_history = true;
+    open_preferences_tab(target.c_str());
+    pref_navigating_history = false;
+    update_navigation_state();
 }
 
-void on_forward(GtkWidget* w, gpointer d) {
+void on_back(GtkWidget*, gpointer) {
     GtkWidget* cur_page = get_current_page_widget();
-    const char* ptype = get_page_type(cur_page);
-    if (strcmp(ptype, "preferences") == 0 && preferences_sidebar && !pref_forward_stack.empty()) {
-        std::string next = pref_forward_stack.back();
-        pref_forward_stack.pop_back();
-        if (!pref_current_page.empty()) pref_back_stack.push_back(pref_current_page);
-        pref_navigating_history = true;
-        open_preferences_tab(next.c_str());
-        pref_navigating_history = false;
-        update_navigation_state();
+    if (strcmp(get_page_type(cur_page), "preferences") == 0) {
+        navigate_pref_history(false);
         return;
     }
+    if (GtkWidget* wv = get_webview_from_page(cur_page)) webkit_web_view_go_back(WEBKIT_WEB_VIEW(wv));
+}
 
-    GtkWidget* wv = get_webview_from_page(cur_page);
-    if (wv) webkit_web_view_go_forward(WEBKIT_WEB_VIEW(wv));
+void on_forward(GtkWidget*, gpointer) {
+    GtkWidget* cur_page = get_current_page_widget();
+    if (strcmp(get_page_type(cur_page), "preferences") == 0) {
+        navigate_pref_history(true);
+        return;
+    }
+    if (GtkWidget* wv = get_webview_from_page(cur_page)) webkit_web_view_go_forward(WEBKIT_WEB_VIEW(wv));
 }
 
 void on_refresh(GtkWidget* w, gpointer d) {
     GtkWidget* cur_page = get_current_page_widget();
     const char* ptype = get_page_type(cur_page);
+    if (strcmp(ptype, "home") == 0) {
+        refresh_home_page_ui(cur_page);
+        update_status_text(tr_full("已刷新", "已重新整理", "Refreshed"), TRUE);
+        return;
+    }
     if (strcmp(ptype, "preferences") == 0) {
         read_records(history_file, history_list);
         read_records(bookmark_file, bookmark_list);
@@ -3866,14 +4372,14 @@ void rebuild_search_engines_ui() {
     if (pref_search_combo && GTK_IS_COMBO_BOX_TEXT(pref_search_combo)) {
         pref_syncing_ui = true;
         gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(pref_search_combo));
-        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_search_combo), "bing",
-            tr_full("必应 (Bing)", "必應 (Bing)", "Bing"));
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_search_combo), "",
+            tr_full("无", "無", "None"));
         for (const auto& ce : custom_search_engines) {
             gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_search_combo), ce.id.c_str(), ce.name.c_str());
         }
-        if (!gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), search_engine.c_str())) {
-            search_engine = "bing";
-            gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), "bing");
+        if (search_engine.empty() || !gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), search_engine.c_str())) {
+            search_engine.clear();
+            gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_search_combo), "");
         }
         pref_syncing_ui = false;
         update_pref_action_bars_visibility();
@@ -3922,7 +4428,7 @@ void rebuild_search_engines_ui() {
                 }
                 save_custom_search_engines();
                 if (search_engine == *target_id) {
-                    search_engine = "bing";
+                    search_engine.clear();
                     save_settings();
                     update_search_engine_in_all_tabs();
                 }
@@ -3940,12 +4446,19 @@ void rebuild_search_engines_ui() {
         gtk_box_pack_start(GTK_BOX(pref_search_list_box), row, FALSE, FALSE, 0);
     };
 
-    add_engine_row("bing",
-        tr_full("必应 (Bing)", "必應 (Bing)", "Bing"),
-        "https://www.bing.com/search?q=",
-        false);
-    for (const auto& ce : custom_search_engines) {
-        add_engine_row(ce.id, ce.name, ce.search_url, true);
+    if (custom_search_engines.empty()) {
+        GtkWidget* empty_lbl = gtk_label_new(tr_full(
+            "当前无搜索引擎，请在下方填写名称和引擎 URL 并添加。",
+            "目前無搜尋引擎，請在下方填寫名稱和引擎 URL 並新增。",
+            "No search engines configured. Fill in the name and URL below to add one."));
+        gtk_label_set_xalign(GTK_LABEL(empty_lbl), 0.0f);
+        gtk_label_set_line_wrap(GTK_LABEL(empty_lbl), TRUE);
+        gtk_widget_set_opacity(empty_lbl, 0.72);
+        gtk_box_pack_start(GTK_BOX(pref_search_list_box), empty_lbl, FALSE, FALSE, 4);
+    } else {
+        for (const auto& ce : custom_search_engines) {
+            add_engine_row(ce.id, ce.name, ce.search_url, true);
+        }
     }
     gtk_widget_show_all(pref_search_list_box);
 }
@@ -3953,16 +4466,17 @@ void rebuild_search_engines_ui() {
 void open_preferences_tab(const char* section_name) {
     if (!notebook || !GTK_IS_NOTEBOOK(notebook)) return;
 
+
     auto normalize_section = [](const char* sec) -> std::string {
         if (!sec || !*sec) return "general";
-        if (strcmp(sec, "advanced") == 0 || strcmp(sec, "sniffer") == 0) return "developer";
         return sec;
     };
     auto section_to_sidebar_index = [](const std::string& page) -> int {
-        if (page == "search") return 1;
-        if (page == "privacy" || page == "history" || page == "bookmarks" || page == "cookies" || page == "permissions") return 2;
-        if (page == "developer") return 3;
-        if (page == "about") return 4;
+        if (page == "home") return 1;
+        if (page == "search") return 2;
+        if (page == "privacy" || page == "history" || page == "bookmarks" || page == "cookies" || page == "permissions") return 3;
+        if (page == "developer") return 4;
+        if (page == "about") return 5;
         return 0;
     };
     auto switch_pref_subpage = [&](const std::string& target) {
@@ -3982,8 +4496,98 @@ void open_preferences_tab(const char* section_name) {
                 pref_navigating_history = false;
             }
         }
-        if (target == "cookies") refresh_cookies_from_manager();
-        if (target == "permissions") refresh_permission_ui();
+        if (target == "history" && !pref_history_loaded) { pref_history_loaded = true; refresh_history_ui(); }
+        if (target == "bookmarks" && !pref_bookmarks_loaded) { pref_bookmarks_loaded = true; refresh_bookmark_ui(); }
+        if (target == "cookies" && !pref_cookies_loaded) { pref_cookies_loaded = true; refresh_cookies_from_manager(); }
+        if (target == "permissions" && !pref_perms_loaded) { pref_perms_loaded = true; refresh_permission_ui(); }
+        if (target == "about") {
+            GtkWidget* ab = gtk_stack_get_child_by_name(GTK_STACK(preferences_stack), "about");
+            if (ab && !g_object_get_data(G_OBJECT(ab), "wb_about_built")) {
+                g_object_set_data(G_OBJECT(ab), "wb_about_built", GINT_TO_POINTER(1));
+                GtkWidget* about_title = gtk_label_new(tr_full("关于 WebBrowser", "關於 WebBrowser", "About WebBrowser"));
+                gtk_style_context_add_class(gtk_widget_get_style_context(about_title), "fx-page-title");
+                gtk_label_set_xalign(GTK_LABEL(about_title), 0.0f);
+                gtk_box_pack_start(GTK_BOX(ab), about_title, FALSE, FALSE, 0);
+
+                GtkWidget* about_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+                gtk_style_context_add_class(gtk_widget_get_style_context(about_card), "fx-card");
+                GtkWidget* about_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+                GdkPixbuf* logo_pb = get_cached_app_icon(64);
+                if (logo_pb) {
+                    gtk_box_pack_start(GTK_BOX(about_header), gtk_image_new_from_pixbuf(logo_pb), FALSE, FALSE, 0);
+                } else {
+                    gtk_box_pack_start(GTK_BOX(about_header), create_vector_icon(ICON_APP_LOGO, 48), FALSE, FALSE, 0);
+                }
+                GtkWidget* about_name = gtk_label_new("WebBrowser");
+                gtk_style_context_add_class(gtk_widget_get_style_context(about_name), "fx-page-title");
+                gtk_label_set_xalign(GTK_LABEL(about_name), 0.0f);
+                gtk_box_pack_start(GTK_BOX(about_header), about_name, FALSE, FALSE, 0);
+                gtk_box_pack_start(GTK_BOX(about_card), about_header, FALSE, FALSE, 0);
+
+                GtkWidget* about_lbl = gtk_label_new(NULL);
+                gtk_label_set_xalign(GTK_LABEL(about_lbl), 0.0f);
+                gtk_label_set_line_wrap(GTK_LABEL(about_lbl), TRUE);
+                const char* markup =
+                    "<b>WebBrowser</b>\n\n"
+                    "由 Sakuragi Group 开发的轻量级 Web 浏览器，面向 Termux:X11 环境。\n"
+                    "A lightweight web browser developed by Sakuragi Group for the Termux:X11 environment.\n\n"
+                    "制作团队 / Developer: Sakuragi Group\n"
+                    "Copyright © Sakuragi Group\n"
+                    "项目仓库 / Repository: <a href='https://github.com/YamaiSakuragi/WebBrowser'>https://github.com/YamaiSakuragi/WebBrowser</a>\n"
+                    "Telegram: <a href='https://t.me/YamaiSakuragi/'>https://t.me/YamaiSakuragi/</a>";
+                gtk_label_set_markup(GTK_LABEL(about_lbl), markup);
+                g_signal_connect(about_lbl, "activate-link", G_CALLBACK(+[](GtkLabel*, const gchar* uri, gpointer) -> gboolean {
+                    if (uri && *uri) add_tab(uri);
+                    return TRUE;
+                }), NULL);
+                gtk_box_pack_start(GTK_BOX(about_card), about_lbl, FALSE, FALSE, 0);
+                gtk_box_pack_start(GTK_BOX(ab), about_card, FALSE, FALSE, 0);
+
+                GtkWidget* kernel_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+                gtk_style_context_add_class(gtk_widget_get_style_context(kernel_card), "fx-card");
+                GtkWidget* kernel_hdr = gtk_label_new(tr_full("浏览器内核信息", "瀏覽器核心資訊", "Browser Engine Info"));
+                gtk_style_context_add_class(gtk_widget_get_style_context(kernel_hdr), "fx-section-title");
+                gtk_label_set_xalign(GTK_LABEL(kernel_hdr), 0.0f);
+                gtk_box_pack_start(GTK_BOX(kernel_card), kernel_hdr, FALSE, FALSE, 0);
+
+                GtkWidget* kernel_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+                GtkIconTheme* icon_theme = gtk_icon_theme_get_default();
+                GtkWidget* kernel_logo_w = nullptr;
+                if (icon_theme) {
+                    const char* theme_names[] = {"webkit", "web-browser", "applications-internet", NULL};
+                    for (int i = 0; theme_names[i]; ++i) {
+                        if (gtk_icon_theme_has_icon(icon_theme, theme_names[i])) {
+                            GdkPixbuf* kpb = gtk_icon_theme_load_icon(icon_theme, theme_names[i], 48, GTK_ICON_LOOKUP_USE_BUILTIN, NULL);
+                            if (kpb) {
+                                kernel_logo_w = gtk_image_new_from_pixbuf(kpb);
+                                g_object_unref(kpb);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!kernel_logo_w) kernel_logo_w = create_vector_icon(ICON_WEBKIT_LOGO, 48);
+                gtk_box_pack_start(GTK_BOX(kernel_row), kernel_logo_w, FALSE, FALSE, 0);
+                WebKitSettings* tmp_ws = webkit_settings_new();
+                const gchar* ua_str = tmp_ws ? webkit_settings_get_user_agent(tmp_ws) : "";
+                char kbuf[1024];
+                snprintf(kbuf, sizeof(kbuf),
+                    "%s: WebKitGTK %u.%u.%u\n%s: GTK %u.%u.%u\nUser-Agent: %s",
+                    tr_full("渲染内核", "算繪核心", "Rendering Engine"),
+                    webkit_get_major_version(), webkit_get_minor_version(), webkit_get_micro_version(),
+                    tr_full("界面工具包", "介面工具包", "UI Toolkit"),
+                    gtk_get_major_version(), gtk_get_minor_version(), gtk_get_micro_version(),
+                    ua_str ? ua_str : "");
+                if (tmp_ws) g_object_unref(tmp_ws);
+                GtkWidget* kernel_lbl = gtk_label_new(kbuf);
+                gtk_label_set_xalign(GTK_LABEL(kernel_lbl), 0.0f);
+                gtk_label_set_line_wrap(GTK_LABEL(kernel_lbl), TRUE);
+                gtk_box_pack_start(GTK_BOX(kernel_row), kernel_lbl, TRUE, TRUE, 0);
+                gtk_box_pack_start(GTK_BOX(kernel_card), kernel_row, FALSE, FALSE, 0);
+                gtk_box_pack_start(GTK_BOX(ab), kernel_card, FALSE, FALSE, 0);
+                gtk_widget_show_all(ab);
+            }
+        }
         gtk_stack_set_visible_child_name(GTK_STACK(preferences_stack), target.c_str());
         if (pref_right_scroll && GTK_IS_SCROLLED_WINDOW(pref_right_scroll)) {
             GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(pref_right_scroll));
@@ -4024,12 +4628,13 @@ void open_preferences_tab(const char* section_name) {
     gtk_style_context_add_class(gtk_widget_get_style_context(preferences_sidebar), "fx-sidebar");
     const char* cats[] = {
         tr_full("常规", "一般", "General"),
+        tr_full("主页", "主頁", "Home"),
         tr_full("搜索", "搜尋", "Search"),
         tr_full("隐私与安全", "隱私與安全", "Privacy & Security"),
         tr_full("高级", "進階", "Advanced"),
         tr_full("关于 WebBrowser", "關於 WebBrowser", "About WebBrowser")
     };
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 6; ++i) {
         GtkWidget* r = gtk_list_box_row_new();
         GtkWidget* lbl = gtk_label_new(cats[i]);
         gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
@@ -4039,9 +4644,6 @@ void open_preferences_tab(const char* section_name) {
     gtk_box_pack_start(GTK_BOX(preferences_page), preferences_sidebar, FALSE, FALSE, 0);
 
     // 右侧可滚动设置内容区
-    read_records(history_file, history_list);
-    read_records(bookmark_file, bookmark_list);
-    load_permissions();
     record_multi_mode = false;
     record_selection_columns.clear();
 
@@ -4078,6 +4680,8 @@ void open_preferences_tab(const char* section_name) {
     gtk_widget_set_hexpand(pref_right_scroll, TRUE);
     gtk_widget_set_vexpand(pref_right_scroll, TRUE);
     preferences_stack = gtk_stack_new();
+    gtk_stack_set_transition_type(GTK_STACK(preferences_stack), GTK_STACK_TRANSITION_TYPE_NONE);
+    gtk_stack_set_transition_duration(GTK_STACK(preferences_stack), 0);
     gtk_stack_set_vhomogeneous(GTK_STACK(preferences_stack), FALSE);
     gtk_stack_set_hhomogeneous(GTK_STACK(preferences_stack), FALSE);
     gtk_container_set_border_width(GTK_CONTAINER(preferences_stack), 20);
@@ -4104,7 +4708,7 @@ void open_preferences_tab(const char* section_name) {
     gtk_grid_set_row_spacing(GTK_GRID(gen_grid), 12);
     gtk_grid_set_column_spacing(GTK_GRID(gen_grid), 18);
 
-    GtkWidget* theme_label = gtk_label_new(tr_full("网站外观（标准深浅色）", "網站外觀（標準深淺色）", "Website appearance"));
+    GtkWidget* theme_label = gtk_label_new(tr_full("网站外观", "網站外觀", "Website appearance"));
     gtk_widget_set_halign(theme_label, GTK_ALIGN_START);
     pref_theme_combo = gtk_combo_box_text_new();
     g_signal_connect(pref_theme_combo, "scroll-event", G_CALLBACK(on_combo_ignore_scroll), NULL);
@@ -4156,9 +4760,6 @@ void open_preferences_tab(const char* section_name) {
     pref_download_dir_entry = gtk_entry_new();
     gtk_widget_set_hexpand(pref_download_dir_entry, TRUE);
     gtk_entry_set_text(GTK_ENTRY(pref_download_dir_entry), download_dir.c_str());
-    g_signal_connect(pref_download_dir_entry, "button-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventButton* ev, gpointer) -> gboolean {
-        return ev && ev->button == 3;
-    }), NULL);
     g_signal_connect(pref_download_dir_entry, "changed", G_CALLBACK(+[](GtkEditable*, gpointer) {
         if (!pref_syncing_ui) update_pref_action_bars_visibility();
     }), NULL);
@@ -4195,7 +4796,7 @@ void open_preferences_tab(const char* section_name) {
     GtkWidget* backup_hdr = gtk_label_new(tr_full("用户数据备份与恢复", "使用者資料備份與還原", "User Data Backup & Restore"));
     gtk_style_context_add_class(gtk_widget_get_style_context(backup_hdr), "fx-section-title");
     gtk_label_set_xalign(GTK_LABEL(backup_hdr), 0.0f);
-    GtkWidget* backup_desc = gtk_label_new(tr_full("导出内容：历史记录、书签、网站权限、设置、自定义搜索引擎及广告拦截规则（保存至下载目录）。", "匯出內容：歷史記錄、書籤、網站權限、設定、自訂搜尋引擎及廣告攔截規則（儲存至下載目錄）。", "Exports history, bookmarks, site permissions, settings, custom search engines, and adblock rules to your download folder."));
+    GtkWidget* backup_desc = gtk_label_new(tr_full("导出内容：历史记录、书签、网站权限、设置、主页壁纸、自定义搜索引擎及广告拦截规则。", "匯出內容：歷史記錄、書籤、網站權限、設定、主頁桌布、自訂搜尋引擎及廣告攔截規則。", "Exports history, bookmarks, site permissions, settings, home wallpaper, custom search engines, and adblock rules."));
     gtk_label_set_xalign(GTK_LABEL(backup_desc), 0.0f);
     gtk_label_set_line_wrap(GTK_LABEL(backup_desc), TRUE);
     GtkWidget* backup_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
@@ -4209,6 +4810,9 @@ void open_preferences_tab(const char* section_name) {
         save_settings();
         save_custom_search_engines();
         save_permissions();
+        write_records(history_file, history_list);
+        write_records(bookmark_file, bookmark_list);
+        save_adblock_rules(adblock_rules_text);
         time_t now = time(0);
         struct tm* tm_info = localtime(&now);
         char ts[32] = "backup";
@@ -4227,6 +4831,9 @@ void open_preferences_tab(const char* section_name) {
         add_if_exists("bookmarks/bookmarks.txt");
         add_if_exists("adblock/rules.txt");
         add_if_exists("permissions/permissions.txt");
+        if (!home_wallpaper_file.empty()) {
+            add_if_exists("home/" + home_wallpaper_file);
+        }
 
         if (targets.empty()) {
             update_status_text(tr_full("没有可导出的用户数据", "沒有可匯出的使用者資料", "No user data to export"), TRUE);
@@ -4269,23 +4876,49 @@ void open_preferences_tab(const char* section_name) {
         if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
             gchar* filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
             if (filename) {
-                std::vector<const gchar*> argv;
-                argv.push_back("tar");
-                argv.push_back("-xzf");
-                argv.push_back(filename);
-                argv.push_back("-C");
-                argv.push_back(base_dir.c_str());
-                argv.push_back(NULL);
+                std::vector<const gchar*> test_argv;
+                test_argv.push_back("tar");
+                test_argv.push_back("-tzf");
+                test_argv.push_back(filename);
+                test_argv.push_back(NULL);
+                gint test_status = 1;
+                GError* test_err = nullptr;
+                gboolean test_ok = g_spawn_sync(NULL, (gchar**)test_argv.data(), NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, &test_status, &test_err);
+                if (test_err) g_error_free(test_err);
+
                 gint exit_status = 1;
-                GError* err = nullptr;
-                gboolean ok = g_spawn_sync(NULL, (gchar**)argv.data(), NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, &exit_status, &err);
-                if (err) g_error_free(err);
+                gboolean ok = FALSE;
+                if (test_ok && test_status == 0) {
+                    g_unlink(settings_file.c_str());
+                    g_unlink(search_engines_file.c_str());
+                    g_unlink(history_file.c_str());
+                    g_unlink(bookmark_file.c_str());
+                    g_unlink(adblock_file.c_str());
+                    g_unlink(permissions_file.c_str());
+                    clear_dir_contents(base_dir + "/home");
+
+                    std::vector<const gchar*> argv;
+                    argv.push_back("tar");
+                    argv.push_back("-xzf");
+                    argv.push_back(filename);
+                    argv.push_back("-C");
+                    argv.push_back(base_dir.c_str());
+                    argv.push_back(NULL);
+                    GError* err = nullptr;
+                    ok = g_spawn_sync(NULL, (gchar**)argv.data(), NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, NULL, &exit_status, &err);
+                    if (err) g_error_free(err);
+                }
                 g_free(filename);
 
                 if (ok && exit_status == 0) {
                     ensure_dir_recursive(base_dir + "/permissions");
+                    search_engine.clear();
                     load_custom_search_engines();
                     load_settings();
+                    if (!has_search_engine()) {
+                        search_engine.clear();
+                        save_settings();
+                    }
                     read_records(history_file, history_list);
                     read_records(bookmark_file, bookmark_list);
                     load_adblock_rules();
@@ -4293,6 +4926,7 @@ void open_preferences_tab(const char* section_name) {
 
                     apply_app_theme();
                     apply_ui_language();
+                    refresh_all_home_tabs();
                     apply_privacy_and_security_policies();
                     apply_adblock_rules();
                     apply_sniffer_user_scripts();
@@ -4303,8 +4937,13 @@ void open_preferences_tab(const char* section_name) {
                     refresh_bookmark_ui();
                     refresh_permission_ui();
                     rebuild_search_engines_ui();
-                    reset_all_pref_drafts();
-                    update_status_text(tr_full("用户数据已导入并生效", "使用者資料已匯入並生效", "User data imported and applied"), TRUE);
+                    reset_all_pref_drafts(true);
+                    update_search_engine_in_all_tabs();
+                    if (!has_search_engine()) {
+                        update_status_text(tr_full("用户数据已导入", "使用者資料已匯入", "User data imported"), TRUE);
+                    } else {
+                        update_status_text(tr_full("用户数据已导入并生效", "使用者資料已匯入並生效", "User data imported and applied"), TRUE);
+                    }
                 } else {
                     update_status_text(tr_full("导入失败，请检查压缩包格式", "匯入失敗，請檢查壓縮檔格式", "Import failed: invalid archive"), TRUE);
                 }
@@ -4347,7 +4986,7 @@ void open_preferences_tab(const char* section_name) {
             }
         }
         save_settings();
-        if (theme_changed) apply_app_theme();
+        if (theme_changed) { apply_app_theme(); refresh_all_home_tabs(); }
         if (lang_changed) {
             apply_ui_language();
             apply_web_settings_to_all_tabs(true);
@@ -4359,7 +4998,187 @@ void open_preferences_tab(const char* section_name) {
     gtk_box_pack_start(GTK_BOX(gen_box), pref_gen_action_bar, FALSE, FALSE, 0);
     gtk_stack_add_named(GTK_STACK(preferences_stack), gen_box, "general");
 
-    // --- 分类 1: 搜索 ---
+    // --- 分类 1: 主页 ---
+    GtkWidget* home_set_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    GtkWidget* home_set_title = gtk_label_new(tr_full("主页", "主頁", "Home"));
+    gtk_style_context_add_class(gtk_widget_get_style_context(home_set_title), "fx-page-title");
+    gtk_label_set_xalign(GTK_LABEL(home_set_title), 0.0f);
+    gtk_box_pack_start(GTK_BOX(home_set_box), home_set_title, FALSE, FALSE, 0);
+
+    GtkWidget* home_bg_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_style_context_add_class(gtk_widget_get_style_context(home_bg_card), "fx-card");
+    GtkWidget* home_bg_hdr = gtk_label_new(tr_full("主页背景与外观", "主頁背景與外觀", "Home Background & Appearance"));
+    gtk_style_context_add_class(gtk_widget_get_style_context(home_bg_hdr), "fx-section-title");
+    gtk_label_set_xalign(GTK_LABEL(home_bg_hdr), 0.0f);
+    gtk_box_pack_start(GTK_BOX(home_bg_card), home_bg_hdr, FALSE, FALSE, 0);
+
+    GtkWidget* home_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(home_grid), 12);
+    gtk_grid_set_column_spacing(GTK_GRID(home_grid), 18);
+
+    GtkWidget* bg_lbl = gtk_label_new(tr_full("背景样式", "背景樣式", "Background Style"));
+    gtk_widget_set_halign(bg_lbl, GTK_ALIGN_START);
+    pref_home_bg_combo = gtk_combo_box_text_new();
+    g_signal_connect(pref_home_bg_combo, "scroll-event", G_CALLBACK(on_combo_ignore_scroll), NULL);
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_home_bg_combo), "default", tr_full("自动", "自動", "Auto"));
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_home_bg_combo), "light", tr_full("浅色", "淺色", "Light"));
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_home_bg_combo), "dark", tr_full("深色", "深色", "Dark"));
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_home_bg_combo), "custom", tr_full("图片", "圖片", "Image"));
+    if (!gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_home_bg_combo), home_bg_mode.c_str())) {
+        gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_home_bg_combo), "default");
+    }
+    g_signal_connect(pref_home_bg_combo, "changed", G_CALLBACK(+[](GtkComboBox*, gpointer) {
+        sync_home_wp_controls();
+        if (!pref_syncing_ui) update_pref_action_bars_visibility();
+    }), NULL);
+    gtk_grid_attach(GTK_GRID(home_grid), bg_lbl, 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(home_grid), pref_home_bg_combo, 1, 0, 1, 1);
+
+    pref_home_wp_title_lbl = gtk_label_new(tr_full("背景图片", "背景圖片", "Wallpaper"));
+    gtk_widget_set_halign(pref_home_wp_title_lbl, GTK_ALIGN_START);
+    pref_home_wp_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    pref_home_wp_label = gtk_label_new("");
+    gtk_label_set_ellipsize(GTK_LABEL(pref_home_wp_label), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(pref_home_wp_label), 24);
+    pref_home_wp_btn = gtk_button_new_with_label(tr_full("选择图片...", "選擇圖片...", "Select Image..."));
+    gtk_widget_set_can_focus(pref_home_wp_btn, FALSE);
+    pref_home_wp_del_btn = gtk_button_new_with_label(tr_full("删除", "刪除", "Delete"));
+    gtk_widget_set_can_focus(pref_home_wp_del_btn, FALSE);
+    pref_pending_wallpaper_file = home_wallpaper_file;
+
+    g_signal_connect(pref_home_wp_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        GtkWidget* dlg = gtk_file_chooser_dialog_new(
+            tr_full("选择主页背景图片", "選擇主頁背景圖片", "Choose Home Wallpaper"),
+            main_window ? GTK_WINDOW(main_window) : NULL,
+            GTK_FILE_CHOOSER_ACTION_OPEN,
+            tr_full("取消", "取消", "Cancel"), GTK_RESPONSE_CANCEL,
+            tr_full("选择", "選擇", "Select"), GTK_RESPONSE_ACCEPT, NULL);
+        GtkFileFilter* filter = gtk_file_filter_new();
+        gtk_file_filter_set_name(filter, "Images (*.png, *.jpg, *.jpeg)");
+        gtk_file_filter_add_pattern(filter, "*.png");
+        gtk_file_filter_add_pattern(filter, "*.jpg");
+        gtk_file_filter_add_pattern(filter, "*.jpeg");
+        gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), filter);
+
+        if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT) {
+            gchar* src = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
+            if (src) {
+                std::string src_str(src);
+                g_free(src);
+                size_t dot = src_str.rfind('.');
+                std::string ext = (dot != std::string::npos) ? to_lower_ascii(src_str.substr(dot)) : ".png";
+                std::string dest_name = "wallpaper" + ext;
+                std::string dest_dir = base_dir + "/home";
+                ensure_dir_recursive(dest_dir);
+                std::string dest_path = dest_dir + "/" + dest_name;
+                gchar* contents = nullptr;
+                gsize len = 0;
+                if (g_file_get_contents(src_str.c_str(), &contents, &len, NULL)) {
+                    if (g_file_set_contents(dest_path.c_str(), contents, len, NULL)) {
+                        pref_pending_wallpaper_file = dest_name;
+                        if (pref_home_bg_combo) gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_home_bg_combo), "custom");
+                        sync_home_wp_controls(true);
+                        update_pref_action_bars_visibility();
+                    }
+                    g_free(contents);
+                }
+            }
+        }
+        gtk_widget_destroy(dlg);
+    }), NULL);
+
+    g_signal_connect(pref_home_wp_del_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+        pref_pending_wallpaper_file.clear();
+        sync_home_wp_controls();
+        update_pref_action_bars_visibility();
+    }), NULL);
+
+    gtk_widget_set_no_show_all(pref_home_wp_btn, TRUE);
+    gtk_widget_set_no_show_all(pref_home_wp_label, TRUE);
+    gtk_widget_set_no_show_all(pref_home_wp_del_btn, TRUE);
+    gtk_box_pack_start(GTK_BOX(pref_home_wp_row), pref_home_wp_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(pref_home_wp_row), pref_home_wp_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(pref_home_wp_row), pref_home_wp_del_btn, FALSE, FALSE, 0);
+    gtk_widget_set_no_show_all(pref_home_wp_title_lbl, TRUE);
+    gtk_widget_set_no_show_all(pref_home_wp_row, TRUE);
+    gtk_grid_attach(GTK_GRID(home_grid), pref_home_wp_title_lbl, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(home_grid), pref_home_wp_row, 1, 1, 1, 1);
+
+    GtkWidget* op_lbl = gtk_label_new(tr_full("搜索框不透明度", "搜尋框不透明度", "Search Box Opacity"));
+    gtk_widget_set_halign(op_lbl, GTK_ALIGN_START);
+    pref_home_opacity_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 10.0, 100.0, 5.0);
+    gtk_widget_set_size_request(pref_home_opacity_scale, 240, -1);
+    gtk_widget_set_halign(pref_home_opacity_scale, GTK_ALIGN_START);
+    gtk_range_set_value(GTK_RANGE(pref_home_opacity_scale), home_search_opacity);
+    gtk_scale_set_digits(GTK_SCALE(pref_home_opacity_scale), 0);
+    gtk_scale_set_value_pos(GTK_SCALE(pref_home_opacity_scale), GTK_POS_RIGHT);
+    gtk_scale_add_mark(GTK_SCALE(pref_home_opacity_scale), 10.0, GTK_POS_BOTTOM, "10%");
+    gtk_scale_add_mark(GTK_SCALE(pref_home_opacity_scale), 50.0, GTK_POS_BOTTOM, "50%");
+    gtk_scale_add_mark(GTK_SCALE(pref_home_opacity_scale), 100.0, GTK_POS_BOTTOM, "100%");
+    g_signal_connect(pref_home_opacity_scale, "value-changed", G_CALLBACK(+[](GtkRange*, gpointer) {
+        if (pref_home_preview_da) gtk_widget_queue_draw(pref_home_preview_da);
+        if (!pref_syncing_ui) update_pref_action_bars_visibility();
+    }), NULL);
+    gtk_grid_attach(GTK_GRID(home_grid), op_lbl, 0, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(home_grid), pref_home_opacity_scale, 1, 2, 1, 1);
+
+    gtk_box_pack_start(GTK_BOX(home_bg_card), home_grid, FALSE, FALSE, 0);
+
+    pref_home_bookmarks_check = gtk_check_button_new_with_label(tr_full("允许在主页搜索框下方显示书签", "允許在主頁搜尋框下方顯示書籤", "Show bookmarks below home search box"));
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_home_bookmarks_check), home_show_bookmarks);
+    g_signal_connect(pref_home_bookmarks_check, "toggled", G_CALLBACK(+[](GtkToggleButton*, gpointer) {
+        if (!pref_syncing_ui) update_pref_action_bars_visibility();
+    }), NULL);
+    gtk_box_pack_start(GTK_BOX(home_bg_card), pref_home_bookmarks_check, FALSE, FALSE, 0);
+
+    GtkWidget* preview_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+    GtkWidget* preview_lbl = gtk_label_new(tr_full("效果预览", "效果預覽", "Preview"));
+    gtk_widget_set_halign(preview_lbl, GTK_ALIGN_START);
+    gtk_widget_set_valign(preview_lbl, GTK_ALIGN_CENTER);
+    pref_home_preview_da = gtk_drawing_area_new();
+    gtk_widget_set_size_request(pref_home_preview_da, 260, 146);
+    g_signal_connect(pref_home_preview_da, "draw", G_CALLBACK(on_home_preview_draw), NULL);
+    gtk_box_pack_start(GTK_BOX(preview_row), preview_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(preview_row), pref_home_preview_da, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(home_bg_card), preview_row, FALSE, FALSE, 0);
+    sync_home_wp_controls();
+
+    gtk_box_pack_start(GTK_BOX(home_set_box), home_bg_card, FALSE, FALSE, 0);
+
+    pref_home_action_bar = create_pref_action_bar(G_CALLBACK(+[](GtkWidget*, gpointer) {
+        std::string chosen_bg = "default";
+        if (pref_home_bg_combo) {
+            const gchar* id = gtk_combo_box_get_active_id(GTK_COMBO_BOX(pref_home_bg_combo));
+            if (id) chosen_bg = id;
+        }
+        if (chosen_bg == "custom") {
+            std::string wp_path = pref_pending_wallpaper_file.empty() ? "" : (base_dir + "/home/" + pref_pending_wallpaper_file);
+            if (pref_pending_wallpaper_file.empty() || !g_file_test(wp_path.c_str(), G_FILE_TEST_EXISTS)) {
+                chosen_bg = "default";
+                pref_pending_wallpaper_file.clear();
+                pref_syncing_ui = true;
+                if (pref_home_bg_combo) gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_home_bg_combo), "default");
+                pref_syncing_ui = false;
+            }
+        }
+        home_bg_mode = chosen_bg;
+        home_wallpaper_file = pref_pending_wallpaper_file;
+        if (pref_home_opacity_scale) {
+            home_search_opacity = gtk_range_get_value(GTK_RANGE(pref_home_opacity_scale));
+        }
+        if (pref_home_bookmarks_check) {
+            home_show_bookmarks = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_home_bookmarks_check));
+        }
+        save_settings();
+        sync_home_wp_controls();
+        refresh_all_home_tabs();
+        update_pref_action_bars_visibility();
+        update_status_text(tr_full("主页设置已应用", "主頁設定已套用", "Home settings applied"), TRUE);
+    }));
+    gtk_box_pack_start(GTK_BOX(home_set_box), pref_home_action_bar, FALSE, FALSE, 0);
+    gtk_stack_add_named(GTK_STACK(preferences_stack), home_set_box, "home");
+
+    // --- 分类 2: 搜索 ---
     GtkWidget* srch_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     GtkWidget* srch_title = gtk_label_new(tr_full("搜索", "搜尋", "Search"));
     gtk_style_context_add_class(gtk_widget_get_style_context(srch_title), "fx-page-title");
@@ -4420,21 +5239,13 @@ void open_preferences_tab(const char* section_name) {
     gtk_widget_set_hexpand(pref_custom_search_url_entry, TRUE);
     gtk_entry_set_placeholder_text(GTK_ENTRY(pref_custom_search_url_entry), "https://www.*.com/search?q=");
 
-    GtkWidget* chome_lbl = gtk_label_new(tr_full("引擎首页", "引擎首頁", "Engine Homepage"));
-    gtk_widget_set_halign(chome_lbl, GTK_ALIGN_START);
-    pref_custom_search_home_entry = gtk_entry_new();
-    gtk_widget_set_hexpand(pref_custom_search_home_entry, TRUE);
-    gtk_entry_set_placeholder_text(GTK_ENTRY(pref_custom_search_home_entry), "https://www.*.com/");
     g_signal_connect(pref_custom_search_name_entry, "populate-popup", G_CALLBACK(on_url_entry_populate_popup), NULL);
     g_signal_connect(pref_custom_search_url_entry, "populate-popup", G_CALLBACK(on_url_entry_populate_popup), NULL);
-    g_signal_connect(pref_custom_search_home_entry, "populate-popup", G_CALLBACK(on_url_entry_populate_popup), NULL);
 
     gtk_grid_attach(GTK_GRID(add_grid), cname_lbl, 0, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(add_grid), pref_custom_search_name_entry, 1, 0, 1, 1);
     gtk_grid_attach(GTK_GRID(add_grid), curl_lbl, 0, 1, 1, 1);
     gtk_grid_attach(GTK_GRID(add_grid), pref_custom_search_url_entry, 1, 1, 1, 1);
-    gtk_grid_attach(GTK_GRID(add_grid), chome_lbl, 0, 2, 1, 1);
-    gtk_grid_attach(GTK_GRID(add_grid), pref_custom_search_home_entry, 1, 2, 1, 1);
     gtk_box_pack_start(GTK_BOX(srch_mgr_card), add_grid, FALSE, FALSE, 0);
 
     pref_add_se_btn = gtk_button_new_with_label(tr_full("添加", "新增", "Add"));
@@ -4446,19 +5257,16 @@ void open_preferences_tab(const char* section_name) {
         if (!pref_add_se_btn) return;
         std::string n = pref_custom_search_name_entry ? trim_whitespace(gtk_entry_get_text(GTK_ENTRY(pref_custom_search_name_entry))) : "";
         std::string u = pref_custom_search_url_entry ? trim_whitespace(gtk_entry_get_text(GTK_ENTRY(pref_custom_search_url_entry))) : "";
-        std::string h = pref_custom_search_home_entry ? trim_whitespace(gtk_entry_get_text(GTK_ENTRY(pref_custom_search_home_entry))) : "";
-        gtk_widget_set_sensitive(pref_add_se_btn, !n.empty() && !u.empty() && !h.empty());
+        gtk_widget_set_sensitive(pref_add_se_btn, !n.empty() && !u.empty());
     });
     g_signal_connect(pref_custom_search_name_entry, "changed", validate_add_se_cb, NULL);
     g_signal_connect(pref_custom_search_url_entry, "changed", validate_add_se_cb, NULL);
-    g_signal_connect(pref_custom_search_home_entry, "changed", validate_add_se_cb, NULL);
 
     g_signal_connect(pref_add_se_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
         std::string name = pref_custom_search_name_entry ? trim_whitespace(gtk_entry_get_text(GTK_ENTRY(pref_custom_search_name_entry))) : "";
         std::string url = pref_custom_search_url_entry ? trim_whitespace(gtk_entry_get_text(GTK_ENTRY(pref_custom_search_url_entry))) : "";
-        std::string home = pref_custom_search_home_entry ? trim_whitespace(gtk_entry_get_text(GTK_ENTRY(pref_custom_search_home_entry))) : "";
-        if (name.empty() || url.empty() || home.empty()) {
-            update_status_text(tr_full("请完整填写搜索引擎名称、引擎 URL 和引擎首页", "請完整填寫搜尋引擎名稱、引擎 URL 與引擎首頁", "Please fill in engine name, search URL, and homepage"), TRUE);
+        if (name.empty() || url.empty()) {
+            update_status_text(tr_full("请完整填写搜索引擎名称和引擎 URL", "請完整填寫搜尋引擎名稱與引擎 URL", "Please fill in engine name and search URL"), TRUE);
             return;
         }
         int max_num = 0;
@@ -4472,12 +5280,15 @@ void open_preferences_tab(const char* section_name) {
         item.id = "custom_" + std::to_string(max_num + 1);
         item.name = name;
         item.search_url = url;
-        item.home_url = home;
         custom_search_engines.push_back(item);
         save_custom_search_engines();
+        if (search_engine.empty()) {
+            search_engine = item.id;
+            save_settings();
+            update_search_engine_in_all_tabs();
+        }
         if (pref_custom_search_name_entry) gtk_entry_set_text(GTK_ENTRY(pref_custom_search_name_entry), "");
         if (pref_custom_search_url_entry) gtk_entry_set_text(GTK_ENTRY(pref_custom_search_url_entry), "");
-        if (pref_custom_search_home_entry) gtk_entry_set_text(GTK_ENTRY(pref_custom_search_home_entry), "");
         if (pref_add_se_btn) gtk_widget_set_sensitive(pref_add_se_btn, FALSE);
         rebuild_search_engines_ui();
         update_status_text((std::string(tr_full("已添加搜索引擎: ", "已新增搜尋引擎: ", "Added search engine: ")) + name).c_str(), TRUE);
@@ -4535,7 +5346,7 @@ void open_preferences_tab(const char* section_name) {
     gtk_widget_set_halign(perm_policy_lbl, GTK_ALIGN_START);
     pref_perm_policy_combo = gtk_combo_box_text_new();
     g_signal_connect(pref_perm_policy_combo, "scroll-event", G_CALLBACK(on_combo_ignore_scroll), NULL);
-    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_perm_policy_combo), "ask", tr_full("每次询问（推荐）", "每次詢問（建議）", "Ask every time (Recommended)"));
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_perm_policy_combo), "ask", tr_full("每次询问", "每次詢問", "Ask every time"));
     gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(pref_perm_policy_combo), "deny", tr_full("默认拒绝所有未授权请求", "預設拒絕所有未授權請求", "Block all new permission requests"));
     gtk_combo_box_set_active_id(GTK_COMBO_BOX(pref_perm_policy_combo), permission_policy.c_str());
     g_signal_connect(pref_perm_policy_combo, "changed", G_CALLBACK(+[](GtkComboBox*, gpointer) {
@@ -4545,7 +5356,7 @@ void open_preferences_tab(const char* section_name) {
     gtk_grid_attach(GTK_GRID(priv_grid), pref_perm_policy_combo, 1, 1, 1, 1);
     gtk_box_pack_start(GTK_BOX(priv_policy_card), priv_grid, FALSE, FALSE, 0);
 
-    pref_media_check = gtk_check_button_new_with_label(tr_full("阻止网站自动播放音视频（需要用户点击）", "封鎖網站自動播放影音（需要使用者點擊）", "Block autoplay of audio and video"));
+    pref_media_check = gtk_check_button_new_with_label(tr_full("阻止网站自动播放音视频", "封鎖網站自動播放影音", "Block autoplay of audio and video"));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(pref_media_check), media_requires_gesture);
     g_signal_connect(pref_media_check, "toggled", G_CALLBACK(+[](GtkToggleButton*, gpointer) {
         if (!pref_syncing_ui) update_pref_action_bars_visibility();
@@ -4669,7 +5480,7 @@ void open_preferences_tab(const char* section_name) {
     }), NULL);
     gtk_box_pack_start(GTK_BOX(ad_card), pref_ad_check, FALSE, FALSE, 0);
 
-    GtkWidget* ad_hint = gtk_label_new(tr_full("每行填写一条拦截域名或关键词（默认无内置规则，# 开头为注释，例如：doubleclick.net）：", "每行填寫一條攔截網域或關鍵字（預設無內建規則，# 開頭為註解，例如：doubleclick.net）：", "One domain or keyword per line (empty by default, # for comments, e.g. doubleclick.net):"));
+    GtkWidget* ad_hint = gtk_label_new(tr_full("每行填写一条拦截域名或关键词：", "每行填寫一條攔截網域或關鍵字：", "One domain or keyword per line:"));
     gtk_label_set_xalign(GTK_LABEL(ad_hint), 0.0f);
     gtk_label_set_line_wrap(GTK_LABEL(ad_hint), TRUE);
     gtk_box_pack_start(GTK_BOX(ad_card), ad_hint, FALSE, FALSE, 0);
@@ -4694,7 +5505,12 @@ void open_preferences_tab(const char* section_name) {
     gtk_label_set_xalign(GTK_LABEL(adblock_status_lbl), 0.0f);
     gtk_box_pack_start(GTK_BOX(ad_card), adblock_status_lbl, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(priv_box), ad_card, FALSE, FALSE, 0);
-    apply_adblock_rules();
+    if (adblock_status_lbl && GTK_IS_LABEL(adblock_status_lbl)) {
+        gtk_label_set_text(GTK_LABEL(adblock_status_lbl),
+            adblock_enabled
+                ? tr_full("广告拦截已启用", "廣告攔截已啟用", "Ad blocker is active")
+                : tr_full("广告拦截已关闭", "廣告攔截已關閉", "Ad blocker is disabled"));
+    }
 
     pref_priv_action_bar = create_pref_action_bar(G_CALLBACK(+[](GtkWidget*, gpointer) {
         bool policy_changed = false;
@@ -4804,7 +5620,6 @@ void open_preferences_tab(const char* section_name) {
         if (pref_sniffer_check) resource_sniffer_enabled = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_sniffer_check));
         if (pref_auto_clear_cache_check) auto_clear_cache_on_exit = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(pref_auto_clear_cache_check));
         save_settings();
-        webkit_website_data_manager_set_network_proxy_settings(data_manager, WEBKIT_NETWORK_PROXY_MODE_NO_PROXY, NULL);
         apply_sniffer_user_scripts();
         apply_web_settings_to_all_tabs(false);
         update_navigation_state();
@@ -4822,7 +5637,6 @@ void open_preferences_tab(const char* section_name) {
     g_object_unref(history_store);
     gtk_container_add(GTK_CONTAINER(scroll_hist), tree_hist);
     gtk_stack_add_named(GTK_STACK(preferences_stack), scroll_hist, "history");
-    refresh_history_ui();
 
     // --- 分类 5: 书签 ---
     GtkWidget* scroll_bm = gtk_scrolled_window_new(NULL, NULL);
@@ -4832,7 +5646,6 @@ void open_preferences_tab(const char* section_name) {
     g_object_unref(bookmark_store);
     gtk_container_add(GTK_CONTAINER(scroll_bm), tree_bm);
     gtk_stack_add_named(GTK_STACK(preferences_stack), scroll_bm, "bookmarks");
-    refresh_bookmark_ui();
 
     // --- 子页面: Cookies 管理 ---
     GtkWidget* scroll_ck_page = gtk_scrolled_window_new(NULL, NULL);
@@ -4847,7 +5660,6 @@ void open_preferences_tab(const char* section_name) {
     g_object_unref(cookie_store);
     gtk_container_add(GTK_CONTAINER(scroll_ck_page), tree_ck_page);
     gtk_stack_add_named(GTK_STACK(preferences_stack), scroll_ck_page, "cookies");
-    refresh_cookies_from_manager();
 
     // --- 子页面: 网站权限管理 ---
     GtkWidget* perm_page_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -4861,23 +5673,19 @@ void open_preferences_tab(const char* section_name) {
     gtk_widget_set_can_focus(perm_deny_all_btn, FALSE);
     gtk_widget_set_can_focus(perm_clear_all_btn, FALSE);
 
-    g_signal_connect(perm_allow_all_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
+    auto set_all_perm_cb = G_CALLBACK(+[](GtkWidget*, gpointer data) {
         if (permission_list.empty()) return;
+        const char* decision = static_cast<const char*>(data);
         std::string ts = now_time_string();
-        for (auto& item : permission_list) { item.decision = "allow"; item.time = ts; }
+        for (auto& item : permission_list) { item.decision = decision; item.time = ts; }
         save_permissions();
         refresh_permission_ui();
-        update_status_text(tr_full("已将所有权限记录设为允许", "已將所有權限記錄設為允許", "All permissions set to Allow"), TRUE);
-    }), NULL);
-
-    g_signal_connect(perm_deny_all_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
-        if (permission_list.empty()) return;
-        std::string ts = now_time_string();
-        for (auto& item : permission_list) { item.decision = "deny"; item.time = ts; }
-        save_permissions();
-        refresh_permission_ui();
-        update_status_text(tr_full("已将所有权限记录设为拒绝", "已將所有權限記錄設為拒絕", "All permissions set to Deny"), TRUE);
-    }), NULL);
+        update_status_text(strcmp(decision, "allow") == 0
+            ? tr_full("已将所有权限记录设为允许", "已將所有權限記錄設為允許", "All permissions set to Allow")
+            : tr_full("已将所有权限记录设为拒绝", "已將所有權限記錄設為拒絕", "All permissions set to Deny"), TRUE);
+    });
+    g_signal_connect(perm_allow_all_btn, "clicked", set_all_perm_cb, (gpointer)"allow");
+    g_signal_connect(perm_deny_all_btn, "clicked", set_all_perm_cb, (gpointer)"deny");
 
     g_signal_connect(perm_clear_all_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer) {
         permission_list.clear();
@@ -4897,7 +5705,7 @@ void open_preferences_tab(const char* section_name) {
     GtkWidget* tree_perm_page = create_record_tree(
         perm_store,
         tr_full("网站与权限", "網站與權限", "Site & Permission"),
-        tr_full("状态与次数（双击切换）", "狀態與次數（雙擊切換）", "Status & Hits (Double-click to toggle)"),
+        tr_full("状态与次数", "狀態與次數", "Status & Hits"),
         tr_full("更新时间", "更新時間", "Updated Time"),
         G_CALLBACK(+[](GtkTreeView* tree, GtkTreePath* tpath, GtkTreeViewColumn*, gpointer) {
             GtkTreeModel* model = gtk_tree_view_get_model(tree);
@@ -4918,123 +5726,21 @@ void open_preferences_tab(const char* section_name) {
     gtk_container_add(GTK_CONTAINER(scroll_perm_page), tree_perm_page);
     gtk_box_pack_start(GTK_BOX(perm_page_box), scroll_perm_page, TRUE, TRUE, 0);
     gtk_stack_add_named(GTK_STACK(preferences_stack), perm_page_box, "permissions");
-    refresh_permission_ui();
 
-    // --- 分类 6: 关于 ---
+    // --- 分类 6: 关于（首次点进“关于”时再按需构建） ---
     GtkWidget* about_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
-    GtkWidget* about_title = gtk_label_new(tr_full("关于 WebBrowser", "關於 WebBrowser", "About WebBrowser"));
-    gtk_style_context_add_class(gtk_widget_get_style_context(about_title), "fx-page-title");
-    gtk_label_set_xalign(GTK_LABEL(about_title), 0.0f);
-    gtk_box_pack_start(GTK_BOX(about_box), about_title, FALSE, FALSE, 0);
-
-    GtkWidget* about_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-    gtk_style_context_add_class(gtk_widget_get_style_context(about_card), "fx-card");
-    GtkWidget* about_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
-    GdkPixbuf* logo_pb = gdk_pixbuf_new_from_file_at_scale(app_icon_path.c_str(), 64, 64, TRUE, NULL);
-    if (logo_pb) {
-        GtkWidget* logo_img = gtk_image_new_from_pixbuf(logo_pb);
-        g_object_unref(logo_pb);
-        gtk_box_pack_start(GTK_BOX(about_header), logo_img, FALSE, FALSE, 0);
-    } else {
-        gtk_box_pack_start(GTK_BOX(about_header), create_vector_icon(ICON_APP_LOGO, 48), FALSE, FALSE, 0);
-    }
-    GtkWidget* about_name = gtk_label_new("WebBrowser");
-    gtk_style_context_add_class(gtk_widget_get_style_context(about_name), "fx-page-title");
-    gtk_label_set_xalign(GTK_LABEL(about_name), 0.0f);
-    gtk_box_pack_start(GTK_BOX(about_header), about_name, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(about_card), about_header, FALSE, FALSE, 0);
-    GtkWidget* about_lbl = gtk_label_new(NULL);
-    gtk_label_set_xalign(GTK_LABEL(about_lbl), 0.0f);
-    gtk_label_set_line_wrap(GTK_LABEL(about_lbl), TRUE);
-    const char* markup =
-        "<b>WebBrowser</b>\n\n"
-        "由 Sakuragi Group 开发的轻量级 Web 浏览器，面向 Termux:X11 环境。\n"
-        "A lightweight web browser developed by Sakuragi Group for the Termux:X11 environment.\n\n"
-        "制作团队 / Developer: Sakuragi Group\n"
-        "Copyright © Sakuragi Group\n"
-        "项目仓库 / Repository: <a href='https://github.com/YamaiSakuragi/WebBrowser'>https://github.com/YamaiSakuragi/WebBrowser</a>\n"
-        "Telegram: <a href='https://t.me/YamaiSakuragi/'>https://t.me/YamaiSakuragi/</a>";
-    gtk_label_set_markup(GTK_LABEL(about_lbl), markup);
-    g_signal_connect(about_lbl, "activate-link", G_CALLBACK(+[](GtkLabel*, const gchar* uri, gpointer) -> gboolean {
-        if (uri && *uri) add_tab(uri);
-        return TRUE;
-    }), NULL);
-    gtk_box_pack_start(GTK_BOX(about_card), about_lbl, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(about_box), about_card, FALSE, FALSE, 0);
-
-    // 浏览器内核信息卡片（动态调用 API 查询版本与内核 Logo）
-    GtkWidget* kernel_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_style_context_add_class(gtk_widget_get_style_context(kernel_card), "fx-card");
-    GtkWidget* kernel_hdr = gtk_label_new(tr_full("浏览器内核信息", "瀏覽器核心資訊", "Browser Engine Info"));
-    gtk_style_context_add_class(gtk_widget_get_style_context(kernel_hdr), "fx-section-title");
-    gtk_label_set_xalign(GTK_LABEL(kernel_hdr), 0.0f);
-    gtk_box_pack_start(GTK_BOX(kernel_card), kernel_hdr, FALSE, FALSE, 0);
-
-    GtkWidget* kernel_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
-    GtkIconTheme* icon_theme = gtk_icon_theme_get_default();
-    GtkWidget* kernel_logo_w = nullptr;
-    if (icon_theme) {
-        const char* theme_names[] = {"webkit", "web-browser", "applications-internet", NULL};
-        for (int i = 0; theme_names[i]; ++i) {
-            if (gtk_icon_theme_has_icon(icon_theme, theme_names[i])) {
-                GdkPixbuf* kpb = gtk_icon_theme_load_icon(icon_theme, theme_names[i], 48, GTK_ICON_LOOKUP_USE_BUILTIN, NULL);
-                if (kpb) {
-                    kernel_logo_w = gtk_image_new_from_pixbuf(kpb);
-                    g_object_unref(kpb);
-                    break;
-                }
-            }
-        }
-    }
-    if (!kernel_logo_w) kernel_logo_w = create_vector_icon(ICON_WEBKIT_LOGO, 48);
-    gtk_box_pack_start(GTK_BOX(kernel_row), kernel_logo_w, FALSE, FALSE, 0);
-
-    WebKitSettings* tmp_ws = webkit_settings_new();
-    const gchar* ua_str = tmp_ws ? webkit_settings_get_user_agent(tmp_ws) : "";
-    char kbuf[1024];
-    snprintf(kbuf, sizeof(kbuf),
-        "%s: WebKitGTK %u.%u.%u\n%s: GTK %u.%u.%u\nUser-Agent: %s",
-        tr_full("渲染内核", "算繪核心", "Rendering Engine"),
-        webkit_get_major_version(), webkit_get_minor_version(), webkit_get_micro_version(),
-        tr_full("界面工具包", "介面工具包", "UI Toolkit"),
-        gtk_get_major_version(), gtk_get_minor_version(), gtk_get_micro_version(),
-        ua_str ? ua_str : "");
-    if (tmp_ws) g_object_unref(tmp_ws);
-    GtkWidget* kernel_lbl = gtk_label_new(kbuf);
-    gtk_label_set_xalign(GTK_LABEL(kernel_lbl), 0.0f);
-    gtk_label_set_line_wrap(GTK_LABEL(kernel_lbl), TRUE);
-    gtk_box_pack_start(GTK_BOX(kernel_row), kernel_lbl, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(kernel_card), kernel_row, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(about_box), kernel_card, FALSE, FALSE, 0);
-
     gtk_stack_add_named(GTK_STACK(preferences_stack), about_box, "about");
 
     g_signal_connect(preferences_sidebar, "row-selected", G_CALLBACK(+[](GtkListBox*, GtkListBoxRow* row, gpointer) {
         if (!row || !preferences_stack || pref_navigating_history) return;
         int idx = gtk_list_box_row_get_index(row);
         const char* name = "general";
-        if (idx == 1) name = "search";
-        else if (idx == 2) name = "privacy";
-        else if (idx == 3) name = "developer";
-        else if (idx == 4) name = "about";
-        reset_all_pref_drafts();
-        if (!pref_current_page.empty() && pref_current_page != name) {
-            pref_back_stack.push_back(pref_current_page);
-            pref_forward_stack.clear();
-        }
-        pref_current_page = name;
-        gtk_stack_set_visible_child_name(GTK_STACK(preferences_stack), name);
-        if (pref_right_scroll && GTK_IS_SCROLLED_WINDOW(pref_right_scroll)) {
-            GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(pref_right_scroll));
-            if (vadj) gtk_adjustment_set_value(vadj, 0.0);
-        }
-        if (pref_data_toolbar) gtk_widget_set_visible(pref_data_toolbar, FALSE);
-        set_record_multi_mode(false);
-        if (url_entry && GTK_IS_ENTRY(url_entry) && get_current_page_widget() == preferences_page) {
-            gtk_entry_set_text(GTK_ENTRY(url_entry), get_current_preferences_url());
-        }
-        sync_tab_bar();
-        update_navigation_state();
+        if (idx == 1) name = "home";
+        else if (idx == 2) name = "search";
+        else if (idx == 3) name = "privacy";
+        else if (idx == 4) name = "developer";
+        else if (idx == 5) name = "about";
+        open_preferences_tab(name);
     }), NULL);
 
     g_signal_connect(preferences_page, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer) {
@@ -5054,11 +5760,25 @@ void open_preferences_tab(const char* section_name) {
         pref_zoom_scale = nullptr;
         pref_download_dir_entry = nullptr;
         pref_gen_action_bar = nullptr;
+        pref_home_bg_combo = nullptr;
+        pref_home_wp_title_lbl = nullptr;
+        pref_home_wp_row = nullptr;
+        pref_home_wp_label = nullptr;
+        pref_home_wp_btn = nullptr;
+        pref_home_wp_del_btn = nullptr;
+        pref_home_preview_da = nullptr;
+        if (pref_home_preview_pixbuf) {
+            g_object_unref(pref_home_preview_pixbuf);
+            pref_home_preview_pixbuf = nullptr;
+        }
+        pref_home_preview_loaded_file.clear();
+        pref_home_opacity_scale = nullptr;
+        pref_home_bookmarks_check = nullptr;
+        pref_home_action_bar = nullptr;
         pref_search_combo = nullptr;
         pref_search_list_box = nullptr;
         pref_custom_search_name_entry = nullptr;
         pref_custom_search_url_entry = nullptr;
-        pref_custom_search_home_entry = nullptr;
         pref_add_se_btn = nullptr;
         pref_srch_action_bar = nullptr;
         pref_cookie_combo = nullptr;
@@ -5084,6 +5804,11 @@ void open_preferences_tab(const char* section_name) {
         pref_back_to_privacy_btn = nullptr;
         record_selection_columns.clear();
         record_multi_button = record_select_all_button = record_invert_button = record_delete_button = record_copy_button = nullptr;
+        pref_any_dirty = false;
+        pref_history_loaded = false;
+        pref_bookmarks_loaded = false;
+        pref_cookies_loaded = false;
+        pref_perms_loaded = false;
         pref_back_stack.clear();
         pref_forward_stack.clear();
         pref_current_page = "general";
@@ -5091,6 +5816,7 @@ void open_preferences_tab(const char* section_name) {
 
     gtk_widget_show_all(preferences_page);
     set_record_multi_mode(false);
+
     int page = gtk_notebook_append_page(GTK_NOTEBOOK(notebook), preferences_page, NULL);
     gtk_notebook_set_current_page(GTK_NOTEBOOK(notebook), page);
 
@@ -5099,9 +5825,6 @@ void open_preferences_tab(const char* section_name) {
     pref_navigating_history = false;
     pref_back_stack.clear();
     pref_forward_stack.clear();
-
-    sync_tab_bar();
-    update_navigation_state();
 }
 
 void on_main_window_destroy(GtkWidget*, gpointer) {
@@ -5146,6 +5869,7 @@ void build_ui(GtkWidget* window) {
     mkdir((base_dir + "/bookmarks").c_str(), 0777);
     mkdir((base_dir + "/adblock").c_str(), 0777);
     mkdir((base_dir + "/permissions").c_str(), 0777);
+    mkdir((base_dir + "/home").c_str(), 0777);
     mkdir((base_dir + "/cookies").c_str(), 0777);
     mkdir((base_dir + "/cache").c_str(), 0777);
 
@@ -5158,7 +5882,18 @@ void build_ui(GtkWidget* window) {
     apply_app_theme();
     read_records(history_file, history_list);
     read_records(bookmark_file, bookmark_list);
+    load_permissions();
 
+    g_chmod(base_dir.c_str(), 0755);
+    {
+        std::string hsts_db = base_dir + "/hsts-storage.db";
+        if (g_file_test(hsts_db.c_str(), G_FILE_TEST_EXISTS)) {
+            g_chmod(hsts_db.c_str(), 0644);
+        }
+        g_unlink((hsts_db + "-wal").c_str());
+        g_unlink((hsts_db + "-shm").c_str());
+        g_unlink((hsts_db + "-journal").c_str());
+    }
     data_manager = webkit_website_data_manager_new(
         "base-data-directory", base_dir.c_str(),
         "base-cache-directory", (base_dir + "/cache").c_str(),
@@ -5485,6 +6220,7 @@ void build_ui(GtkWidget* window) {
     // 3. 进度条
     progress_bar = gtk_progress_bar_new();
     gtk_widget_set_size_request(progress_bar, -1, 3);
+    gtk_widget_set_no_show_all(progress_bar, TRUE);
     gtk_widget_hide(progress_bar);
     gtk_box_pack_start(GTK_BOX(vbox), progress_bar, FALSE, FALSE, 0);
 
@@ -5509,6 +6245,7 @@ void build_ui(GtkWidget* window) {
 
     gtk_widget_set_margin_start(status_overlay, 10);
     gtk_widget_set_margin_bottom(status_overlay, 10);
+    gtk_widget_set_no_show_all(status_overlay, TRUE);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), status_overlay);
     gtk_widget_hide(status_overlay);
 
@@ -5567,17 +6304,18 @@ void build_ui(GtkWidget* window) {
     g_signal_connect(window, "size-allocate", G_CALLBACK(on_window_size_allocate), NULL);
 
     apply_ui_language();
-    add_tab(get_home_url().c_str());
+    add_home_tab();
 }
 
 int main(int argc, char* argv[]) {
     g_setenv("WEBKIT_DISABLE_COMPOSITING_MODE", "1", TRUE);
     g_setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", TRUE);
     g_setenv("NO_AT_BRIDGE", "1", TRUE);
+    g_setenv("GTK_A11Y", "none", TRUE);
 
     gtk_init(&argc, &argv);
     if (GtkSettings* gs = gtk_settings_get_default()) {
-        g_object_set(gs, "gtk-enable-tooltips", FALSE, NULL);
+        g_object_set(gs, "gtk-enable-tooltips", FALSE, "gtk-enable-animations", FALSE, NULL);
     }
     GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window), "WebBrowser");
