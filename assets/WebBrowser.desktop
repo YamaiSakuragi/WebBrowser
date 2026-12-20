@@ -1,0 +1,8 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=WebBrowser
+Exec=WebBrowser
+Icon=/data/data/com.termux/files/usr/share/icons/hicolor/64x64/apps/WebBrowser.png
+Terminal=false
+Categories=Network;

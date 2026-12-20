@@ -4529,12 +4529,12 @@ void open_preferences_tab(const char* section_name) {
                 gtk_label_set_line_wrap(GTK_LABEL(about_lbl), TRUE);
                 const char* markup =
                     "<b>WebBrowser</b>\n\n"
-                    "由 Sakuragi Group 开发的轻量级 Web 浏览器，面向 Termux:X11 环境。\n"
-                    "A lightweight web browser developed by Sakuragi Group for the Termux:X11 environment.\n\n"
-                    "制作团队 / Developer: Sakuragi Group\n"
-                    "Copyright © Sakuragi Group\n"
+                    "由 MUHYO Group 开发的轻量级 Web 浏览器，面向 Termux:X11 环境。\n"
+                    "A lightweight web browser developed by MUHYO Group for the Termux:X11 environment.\n\n"
+                    "制作团队 / Developer: MUHYO Group\n"
+                    "Copyright © MUHYO Group\n"
                     "项目仓库 / Repository: <a href='https://github.com/YamaiSakuragi/WebBrowser'>https://github.com/YamaiSakuragi/WebBrowser</a>\n"
-                    "Telegram: <a href='https://t.me/YamaiSakuragi/'>https://t.me/YamaiSakuragi/</a>";
+                    "Telegram: <a href='https://t.me/YamaiSakuragi/'>https://t.me/MUHYO_Group/</a>";
                 gtk_label_set_markup(GTK_LABEL(about_lbl), markup);
                 g_signal_connect(about_lbl, "activate-link", G_CALLBACK(+[](GtkLabel*, const gchar* uri, gpointer) -> gboolean {
                     if (uri && *uri) add_tab(uri);
