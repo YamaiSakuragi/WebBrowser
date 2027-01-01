@@ -1,10 +1,10 @@
 clear
 cat << "INFO"
 ║Installer╠═══════════════════════════════════
-Program              WebBrowser
-Dev                  MUHYO   
-Installer Versionv   10.2
-WebBrowser Version   30.6
+Program                  WebBrowser
+Developer                ©Sakuragi_Dev
+Installer Versionv       10.2
+WebBrowser Version       30.6
 ══════════════════════════════════════════════
 [1] Install Dependencies
 [2] Install Application
